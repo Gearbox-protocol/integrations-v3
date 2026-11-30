@@ -12,6 +12,7 @@ import {ICreditAccountV3} from "@gearbox-protocol/core-v3/contracts/interfaces/I
 import {ICreditManagerV3} from "@gearbox-protocol/core-v3/contracts/interfaces/ICreditManagerV3.sol";
 
 import {MidasDepositor} from "./MidasDepositor.sol";
+import {MidasLiquidator} from "./MidasLiquidator.sol";
 import {MidasDepositVaultPhantomToken} from "./MidasDepositVaultPhantomToken.sol";
 import {ReentrancyGuardTrait} from "@gearbox-protocol/core-v3/contracts/traits/ReentrancyGuardTrait.sol";
 import {CACheckerTrait} from "../common/CACheckerTrait.sol";
@@ -85,7 +86,6 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     /// @param _expectedDepositDuration Expected duration of a deposit request (for informational purposes)
     /// @param _withDelayedDeposits Whether to deploy a deposit phantom token for delayed deposits
     /// @param _priceDepositsByCurrentRate Whether to price deposits by current or initial mToken rate
-    /// @param _transferMaster Shared Midas liquidator / transfer master
     /// @param _addressProvider Address of the Gearbox AddressProviderV3
     constructor(
         address _midasDepositVault,
@@ -96,14 +96,12 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
         uint256 _expectedDepositDuration,
         bool _withDelayedDeposits,
         bool _priceDepositsByCurrentRate,
-        address _transferMaster,
         address _addressProvider
     ) CACheckerTrait(_allowedMarketConfigurator) RedemptionLoggingTrait(_addressProvider) {
         midasDepositVault = _midasDepositVault;
         tokenIn = _tokenIn;
         referrerId = _referrerId;
         mode = _mode;
-        transferMaster = _transferMaster;
         mToken = IMidasDepositVault(_midasDepositVault).mToken();
 
         if (_mode == MidasMode.Permissionless) {
@@ -125,6 +123,7 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
                 _midasDepositVault, _tokenIn, _referrerId, _priceDepositsByCurrentRate
             )
         );
+        transferMaster = address(new MidasLiquidator{salt: DEPOSIT_GATEWAY_SALT}());
         phantomToken = _withDelayedDeposits
             ? address(new MidasDepositVaultPhantomToken{salt: DEPOSIT_GATEWAY_SALT}(address(this), mToken, _tokenIn))
             : address(0);
@@ -145,11 +144,13 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
         _logRedemption(msg.sender, depositor, extraData);
     }
 
-    /// @notice Requests a deposit with a non-zero instant share
+    /// @notice Requests a deposit with part of the amount deposited instantly
     /// @param amountTokenIn Amount of payment token to deposit (native decimals)
     /// @param instantShare Fraction (in bp) of the amount to deposit instantly
     /// @param minReceiveAmountInstantShare Minimum amount of mToken to receive for the instant share
     /// @param extraData Additional deposit data to log
+    /// @dev Every request gets its own depositor clone, since Midas settles requests independently and a depositor
+    ///      can only ever hold one of them
     function requestDepositHybrid(
         uint256 amountTokenIn,
         uint256 instantShare,
@@ -174,6 +175,7 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
             MidasDepositor depositor = MidasDepositor(depositors_[i]);
             uint256 claimable = depositor.claimableTokenOutAmount();
 
+            // the last depositor only needs to be drained partially, and stays pending with the leftover balance
             if (remainder < claimable) {
                 depositor.withdraw(remainder);
                 remainder = 0;
@@ -218,6 +220,8 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     /// @param newAccount The new account to transfer the depositor to
     /// @dev Can only be used when account transfers are unlocked for a specific account - usually during liquidations
     /// @dev The depositor is removed forever from pending depositors, which means it can only be transferred once
+    /// @dev Transfers to self and to the zero address are rejected: both would drop the depositor from the pending
+    ///      set with no way back, silently removing the position from collateral valuation
     function transferDepositor(address depositor, address newAccount) external nonReentrant onlyEligibleAccount {
         if (
             newAccount == msg.sender || newAccount == address(0)
@@ -238,6 +242,8 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     }
 
     /// @notice Gives an account a greenlisted role
+    /// @dev Permissioned mTokens require the greenlist for transfers, so an account needs it before it can
+    ///      hold or move them. The grant is permanent — the gateway never revokes it.
     function receiveGreenlist() external nonReentrant onlyEligibleAccount {
         if (mode == MidasMode.Permissionless) {
             revert GreenlistRequestedInNonPermissionedModeException();
@@ -246,7 +252,10 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
         _grantGreenlistIfRequired(msg.sender);
     }
 
-    /// @notice Returns the pending and claimable amounts of mToken for an account
+    /// @notice Returns the pending and claimable amounts of mToken for an account, for all currently counted depositors
+    /// @param account The account to check
+    /// @return pendingAmount The pending amount of mToken
+    /// @return claimableAmount The claimable amount of mToken
     function pendingAndClaimableTokenOutAmounts(address account)
         external
         view
@@ -260,21 +269,28 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     }
 
     /// @notice Returns the pending depositors for an account
+    /// @param account The account to check
+    /// @return The pending depositors for the account
     function pendingDepositors(address account) external view returns (address[] memory) {
         return accountToPendingDepositors[account].values();
     }
 
     /// @notice Returns all depositors for an account
+    /// @param account The account to check
+    /// @return The depositors for the account
     function depositors(address account) external view returns (address[] memory) {
         return accountToDepositors[account].values();
     }
 
     /// @notice Returns whether a credit account owner satisfies the greenlist requirement, and the mToken address
+    /// @dev Answers only the owner-level permission question. It is not the full `onlyEligibleAccount` gate, which
+    ///      additionally requires the *caller* to be a credit account of the allowed market configurator.
     function isEligibleAccountOwner(address account) external view returns (bool, address) {
         return (_isGreenlistedIfRequired(account), mToken);
     }
 
     /// @notice Whether `account` is eligible to interact with the gateway
+    /// @dev Extends the base CA/MC check with the Permissioned-mode greenlist requirement on the borrower
     function isAccountEligible(address account) public view override(CACheckerTrait, ICAChecker) returns (bool) {
         if (!super.isAccountEligible(account)) return false;
 
@@ -298,6 +314,7 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     }
 
     /// @dev Whether `account` satisfies the gateway's greenlist requirement
+    /// @dev Outside Permissioned mode there is no greenlist requirement, so any account satisfies it
     function _isGreenlistedIfRequired(address account) internal view returns (bool) {
         return mode != MidasMode.Permissioned || IMidasAccessControl(accessControl).hasRole(greenlistedRole, account);
     }
