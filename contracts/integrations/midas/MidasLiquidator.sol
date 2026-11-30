@@ -16,12 +16,12 @@ import {IMidasRedemptionGateway} from "./interfaces/IMidasRedemptionGateway.sol"
 import {IMidasLiquidator} from "./interfaces/IMidasLiquidator.sol";
 
 /// @title Midas liquidator
-/// @notice Acts as the transfer master for Midas redemption and deposit gateways, enabling redeemer/depositor
-///         transfers for the duration of a liquidation. Unlike RWA integrations that price pending positions
-///         differently for collateral valuation and liquidation, Midas values pending requests identically in both
-///         cases, so this contract performs no collateral/liquidity math and simply forwards the liquidator-supplied
-///         calls while transfers are unlocked for the liquidated account.
-/// @dev A single liquidator instance can be shared by redemption and deposit gateways for the same market.
+/// @notice Acts as the transfer master for a Midas gateway, enabling redeemer/depositor transfers for the duration
+///         of a liquidation. Unlike RWA integrations that price pending positions differently for collateral
+///         valuation and liquidation, Midas values pending requests identically in both cases, so this contract
+///         performs no collateral/liquidity math and simply forwards the liquidator-supplied calls while transfers
+///         are unlocked for the liquidated account.
+/// @dev Each gateway deploys its own liquidator in the constructor and sets it as `transferMaster`.
 contract MidasLiquidator is ReentrancyGuardTrait, IMidasLiquidator {
     using SafeERC20 for IERC20;
 

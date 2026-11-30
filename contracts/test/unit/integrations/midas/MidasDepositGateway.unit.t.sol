@@ -9,7 +9,6 @@ import {ERC20Mock} from "@gearbox-protocol/core-v3/contracts/test/mocks/token/ER
 
 import {MidasDepositGateway} from "../../../../integrations/midas/MidasDepositGateway.sol";
 import {MidasDepositor} from "../../../../integrations/midas/MidasDepositor.sol";
-import {MidasLiquidator} from "../../../../integrations/midas/MidasLiquidator.sol";
 import {MidasDepositVaultPhantomToken} from "../../../../integrations/midas/MidasDepositVaultPhantomToken.sol";
 import {IMidasDepositGateway} from "../../../../integrations/midas/interfaces/IMidasDepositGateway.sol";
 import {MidasMode} from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
@@ -195,7 +194,7 @@ contract RedemptionLoggerAddressProviderMock is IAddressProvider {
 contract MidasDepositGatewayUnitTest is Test {
     MidasDepositGateway gateway;
     MidasDepositVaultMockForGateway depositVault;
-    MidasLiquidator liquidator;
+    address transferMaster;
     RedemptionLogger redemptionLogger;
     RedemptionLoggerAddressProviderMock addressProvider;
 
@@ -222,7 +221,6 @@ contract MidasDepositGatewayUnitTest is Test {
         contractsRegister.setCreditManager(creditManager, true);
 
         depositVault = new MidasDepositVaultMockForGateway(mToken, address(new MidasDataFeedMock()));
-        liquidator = new MidasLiquidator();
         redemptionLogger = new RedemptionLogger(address(this));
         addressProvider = new RedemptionLoggerAddressProviderMock(address(redemptionLogger));
 
@@ -235,9 +233,9 @@ contract MidasDepositGatewayUnitTest is Test {
             DEPOSIT_DURATION,
             true,
             true,
-            address(liquidator),
             address(addressProvider)
         );
+        transferMaster = gateway.transferMaster();
         redemptionLogger.setGatewayAllowed(address(gateway), true);
     }
 
@@ -249,8 +247,9 @@ contract MidasDepositGatewayUnitTest is Test {
         assertEq(gateway.mToken(), mToken, "Incorrect mToken");
         assertEq(gateway.tokenIn(), tokenIn, "Incorrect tokenIn");
         assertEq(gateway.referrerId(), REFERRER_ID, "Incorrect referrerId");
-        assertEq(gateway.transferMaster(), address(liquidator), "Incorrect shared transfer master");
-        assertEq(IVersion(gateway.transferMaster()).version(), 3_12, "Incorrect liquidator version");
+        assertTrue(transferMaster != address(0), "Transfer master not deployed");
+        assertEq(IVersion(transferMaster).contractType(), "RWA_LIQUIDATOR::MIDAS", "Incorrect transfer master type");
+        assertEq(IVersion(transferMaster).version(), 3_12, "Incorrect liquidator version");
         assertTrue(gateway.phantomToken() != address(0), "Phantom token not deployed");
         assertEq(
             MidasDepositVaultPhantomToken(gateway.phantomToken()).underlying(), mToken, "Phantom underlying not mToken"
@@ -306,7 +305,7 @@ contract MidasDepositGatewayUnitTest is Test {
         assertEq(IERC20(mToken).balanceOf(depositor), 30e18, "Depositor leftover incorrect");
     }
 
-    /// @notice U:[MID-DG-5]: `transferDepositor` works when unlocked by the shared liquidator
+    /// @notice U:[MID-DG-5]: `transferDepositor` works when unlocked by the gateway-deployed liquidator
     function test_U_MID_DG_05_transferDepositor_works_when_unlocked() public {
         deal(tokenIn, creditAccount, 100e18);
         CreditAccountMock(creditAccount).approveToken(tokenIn, address(gateway), type(uint256).max);
@@ -320,9 +319,7 @@ contract MidasDepositGatewayUnitTest is Test {
 
         // Unlock transfers the same way the liquidator does during liquidation.
         vm.store(
-            address(liquidator),
-            bytes32(uint256(0)),
-            bytes32(uint256(uint8(1)) | (uint256(uint160(creditAccount)) << 8))
+            transferMaster, bytes32(uint256(0)), bytes32(uint256(uint8(1)) | (uint256(uint160(creditAccount)) << 8))
         );
 
         vm.prank(creditAccount);
