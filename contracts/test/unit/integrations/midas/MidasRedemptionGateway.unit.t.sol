@@ -110,7 +110,8 @@ contract MidasRedemptionVaultMock {
         returns (address, address, uint8, uint256, uint256, uint256, uint256, uint256, uint256, uint256)
     {
         Request memory r = _requests[requestId];
-        return (r.sender, r.tokenOut, r.status, r.amountMTokenIn, r.mTokenRate, r.tokenOutRate, 0, 0, 0, 0);
+        // Match Midas V2 Request order: feePercent sits between status and amountMToken.
+        return (r.sender, r.tokenOut, r.status, 0, r.amountMTokenIn, r.mTokenRate, r.tokenOutRate, 0, 0, 0);
     }
 }
 

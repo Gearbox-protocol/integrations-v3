@@ -37,10 +37,10 @@ interface IMidasRedemptionVault {
             address recipient,
             address tokenOut,
             RedemptionStatus status,
+            uint256 feePercent,
             uint256 amountMToken,
             uint256 mTokenRate,
             uint256 tokenOutRate,
-            uint256 feePercent,
             uint256 amountMTokenInstant,
             uint256 approvedMTokenRate,
             uint256 amountTokenOut
