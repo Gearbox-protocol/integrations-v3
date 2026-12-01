@@ -135,6 +135,9 @@ contract MidasDepositor {
     ///      claimable mToken balance; on rejection Midas returns nothing.
     /// @dev Uses the live mToken data feed when configured (`_priceDepositsByCurrentRate`), otherwise the initial
     ///      `tokenOutRate` from the request.
+    /// @dev `usdAmountWithoutFees` is the amount of the deposited token already multiplied by tokenInRate - deposit
+    ///      vaults store the input amount in this format, unlike redemption vaults. Hence we simply divide that amount
+    ///      by the mToken rate to get the expected output amount.
     function pendingTokenOutAmount() external view returns (uint256) {
         (,, DepositStatus status,, uint256 usdAmountWithoutFees, uint256 tokenOutRate,,,) =
             IMidasDepositVault(midasDepositVault).mintRequests(requestId);

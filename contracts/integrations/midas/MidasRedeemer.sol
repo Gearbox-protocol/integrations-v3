@@ -128,7 +128,7 @@ contract MidasRedeemer {
     /// @dev Uses the live mToken data feed when configured (`_priceWithdrawalsByCurrentRate`), otherwise the initial
     ///      `mTokenRate` from the request.
     function pendingTokenOutAmount() external view returns (uint256) {
-        (,, RedemptionStatus status, uint256 amountMToken, uint256 mTokenRate, uint256 tokenOutRate,,,,) =
+        (,, RedemptionStatus status,, uint256 amountMToken, uint256 mTokenRate, uint256 tokenOutRate,,,) =
             IMidasRedemptionVault(midasRedemptionVault).redeemRequests(requestId);
 
         if (status != RedemptionStatus.PENDING) return 0;
