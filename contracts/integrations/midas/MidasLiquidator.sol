@@ -11,7 +11,9 @@ import {ICreditManagerV3} from "@gearbox-protocol/core-v3/contracts/interfaces/I
 import {ICreditFacadeV3, MultiCall} from "@gearbox-protocol/core-v3/contracts/interfaces/ICreditFacadeV3.sol";
 import {ICreditFacadeV3Multicall} from "@gearbox-protocol/core-v3/contracts/interfaces/ICreditFacadeV3Multicall.sol";
 import {ICreditAccountV3} from "@gearbox-protocol/core-v3/contracts/interfaces/ICreditAccountV3.sol";
+import {PriceUpdate} from "@gearbox-protocol/core-v3/contracts/interfaces/base/IPriceFeedStore.sol";
 
+import {LiquidationChecksTrait} from "../common/LiquidationChecksTrait.sol";
 import {IMidasRedemptionGateway} from "./interfaces/IMidasRedemptionGateway.sol";
 import {IMidasLiquidator} from "./interfaces/IMidasLiquidator.sol";
 
@@ -22,7 +24,7 @@ import {IMidasLiquidator} from "./interfaces/IMidasLiquidator.sol";
 ///         performs no collateral/liquidity math and simply forwards the liquidator-supplied calls while transfers
 ///         are unlocked for the liquidated account.
 /// @dev Each gateway deploys its own liquidator in the constructor and sets it as `transferMaster`.
-contract MidasLiquidator is ReentrancyGuardTrait, IMidasLiquidator {
+contract MidasLiquidator is ReentrancyGuardTrait, LiquidationChecksTrait, IMidasLiquidator {
     using SafeERC20 for IERC20;
 
     bytes32 public constant override contractType = "RWA_LIQUIDATOR::MIDAS";
@@ -59,11 +61,18 @@ contract MidasLiquidator is ReentrancyGuardTrait, IMidasLiquidator {
 
         address creditFacade = ICreditManagerV3(creditManager).creditFacade();
 
+        (MultiCall[] memory remainingCalls, PriceUpdate[] memory priceUpdates) =
+            _cutOnDemandPriceUpdates(creditFacade, calls);
+
+        _applyPriceUpdates(creditFacade, priceUpdates);
+
+        _revertIfNotAllowedToLiquidate(creditFacade, creditManager, creditAccount, msg.sender, lossPolicyData);
+
         _forwardCollateral(creditManager, creditFacade, calls);
 
         // redeemer/depositor transfers are unlocked for exactly the span of the facade call, and only for this account
         transferableRedeemerOwner = creditAccount;
-        ICreditFacadeV3(creditFacade).liquidateCreditAccount(creditAccount, msg.sender, calls, lossPolicyData);
+        ICreditFacadeV3(creditFacade).liquidateCreditAccount(creditAccount, msg.sender, remainingCalls, lossPolicyData);
         transferableRedeemerOwner = address(0);
     }
 
