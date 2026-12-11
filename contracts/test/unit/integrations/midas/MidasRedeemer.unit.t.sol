@@ -36,6 +36,7 @@ contract MidasRedemptionVaultMock {
         uint256 amountMTokenIn;
         uint256 mTokenRate;
         uint256 tokenOutRate;
+        uint256 amountMTokenInstant;
     }
 
     address public immutable mToken;
@@ -57,9 +58,33 @@ contract MidasRedemptionVaultMock {
             status: 0,
             amountMTokenIn: amountMTokenIn,
             mTokenRate: 1e18,
-            tokenOutRate: 1e18
+            tokenOutRate: 1e18,
+            amountMTokenInstant: 0
         });
         return currentRequestId;
+    }
+
+    function redeemRequest(
+        address tokenOut,
+        uint256 amountMTokenIn,
+        address recipientRequest,
+        uint256 instantShare,
+        uint256,
+        address
+    ) external returns (uint256, uint256) {
+        uint256 instantAmount = (amountMTokenIn * instantShare) / 10_000;
+
+        currentRequestId++;
+        _requests[currentRequestId] = Request({
+            sender: recipientRequest,
+            tokenOut: tokenOut,
+            status: 0,
+            amountMTokenIn: amountMTokenIn - instantAmount,
+            mTokenRate: 1e18,
+            tokenOutRate: 1e18,
+            amountMTokenInstant: instantAmount
+        });
+        return (currentRequestId, 0);
     }
 
     function setStatus(uint256 requestId, uint8 status) external {
@@ -78,7 +103,18 @@ contract MidasRedemptionVaultMock {
     {
         Request memory r = _requests[requestId];
         // Match Midas V2 Request order: feePercent sits between status and amountMToken.
-        return (r.sender, r.tokenOut, r.status, 0, r.amountMTokenIn, r.mTokenRate, r.tokenOutRate, 0, 0, 0);
+        return (
+            r.sender,
+            r.tokenOut,
+            r.status,
+            0,
+            r.amountMTokenIn,
+            r.mTokenRate,
+            r.tokenOutRate,
+            r.amountMTokenInstant,
+            0,
+            0
+        );
     }
 }
 
@@ -265,6 +301,65 @@ contract MidasRedeemerUnitTest is Test {
 
         // 100e18 * 2e18 / 1e18 = 200e18 (initial rate of 1.5e18 is ignored)
         assertEq(averageRedeemer.pendingTokenOutAmount(), 200e18, "Should use live rate");
+    }
+
+    /// @notice U:[MID-R-7C]: `Average` mode values the delayed part as the live-rate total net of the instant part
+    function test_U_MID_R_07C_pendingTokenOutAmount_average_mode_hybrid() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeemHybrid(100e18, 2_500, 0);
+
+        // 25e18 mToken redeemed instantly at the initial rate of 1e18, 75e18 left in the request
+        vault.setRates(1, 1e18, 1e18);
+        dataFeed.setRate(1.2e18);
+
+        // target = (75 + 25) * 1.2 = 120; instant part = 25 * 1 = 25; delayed part = 95
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 95e18, "Should be live-rate total net of instant part");
+
+        // `Live` mode would value the delayed part by the live rate alone: 75 * 1.2 = 90
+        MidasRedeemer liveRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Live);
+        liveRedeemer.setAccount(account);
+        liveRedeemer.requestRedeemHybrid(100e18, 2_500, 0);
+        assertEq(liveRedeemer.pendingTokenOutAmount(), 90e18, "Live mode should ignore the instant part");
+    }
+
+    /// @notice U:[MID-R-7D]: `Average` mode returns 0 when the instant part is worth at least the total
+    function test_U_MID_R_07D_pendingTokenOutAmount_average_mode_returns_zero_when_instant_exceeds_total() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeemHybrid(100e18, 2_500, 0);
+
+        // target = 100 * 0.25 = 25, instant part = 25 * 1 = 25
+        dataFeed.setRate(0.25e18);
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 0, "Should be 0 when target equals instant part");
+
+        dataFeed.setRate(0.1e18);
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 0, "Should be 0 when target is below instant part");
+    }
+
+    /// @notice U:[MID-R-7E]: `Average` mode with no instant part equals `Live` mode
+    function test_U_MID_R_07E_pendingTokenOutAmount_average_mode_plain_request_equals_live() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeem(100e18);
+
+        vault.setRates(1, 1.5e18, 1.25e18);
+        dataFeed.setRate(2e18);
+
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 160e18, "100 * 2 / 1.25");
+    }
+
+    /// @notice U:[MID-R-2A]: `isHybrid` is set only by hybrid requests
+    function test_U_MID_R_02A_isHybrid_is_set_only_by_hybrid_requests() public {
+        assertFalse(redeemer.isHybrid(), "Should not be hybrid before requesting");
+
+        redeemer.requestRedeem(100e18);
+        assertFalse(redeemer.isHybrid(), "Plain request should not be hybrid");
+
+        MidasRedeemer hybridRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Live);
+        hybridRedeemer.setAccount(account);
+        hybridRedeemer.requestRedeemHybrid(100e18, 0, 0);
+        assertTrue(hybridRedeemer.isHybrid(), "Hybrid request should be marked, even with zero instant share");
     }
 
     /// @notice U:[MID-R-8]: `claimableTokenOutAmount` returns the redeemer's token balance

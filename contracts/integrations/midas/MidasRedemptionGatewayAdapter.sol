@@ -145,8 +145,7 @@ contract MidasRedemptionGatewayAdapter is AbstractAdapter, IMidasRedemptionGatew
     /// @param amountMTokenIn Amount of mToken to redeem
     /// @param instantShare Fraction (in bp) of the amount to redeem instantly
     /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share
-    /// @dev Returns `true` to allow safe pricing for the redemption phantom token.
-    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
+    /// @dev Returns `true` to allow safe pricing for the redemption phantom token
     function redeemRequestHybrid(uint256 amountMTokenIn, uint256 instantShare, uint256 minReceiveAmountInstantShare)
         external
         override
@@ -163,8 +162,7 @@ contract MidasRedemptionGatewayAdapter is AbstractAdapter, IMidasRedemptionGatew
     /// @param instantShare Fraction (in bp) of the amount to redeem instantly
     /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share
     /// @param extraData Additional redemption data to log
-    /// @dev Returns `true` to allow safe pricing for the redemption phantom token.
-    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
+    /// @dev Returns `true` to allow safe pricing for the redemption phantom token
     function redeemRequestHybrid(
         uint256 amountMTokenIn,
         uint256 instantShare,
@@ -182,7 +180,6 @@ contract MidasRedemptionGatewayAdapter is AbstractAdapter, IMidasRedemptionGatew
     /// @dev Does nothing and returns `false` if the balance does not exceed `leftoverAmount`,
     ///      otherwise returns `true` to allow safe pricing for the redemption phantom token.
     ///      The minimum amount of quote token for the instant share is derived from `minInstantRateRAY`.
-    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
     function redeemRequestHybridDiff(uint256 leftoverAmount, uint256 instantShare, uint256 minInstantRateRAY)
         external
         override
@@ -214,7 +211,6 @@ contract MidasRedemptionGatewayAdapter is AbstractAdapter, IMidasRedemptionGatew
     /// @dev Does nothing and returns `false` if the balance does not exceed `leftoverAmount`,
     ///      otherwise returns `true` to allow safe pricing for the redemption phantom token.
     ///      The minimum amount of quote token for the instant share is derived from `minInstantRateRAY`.
-    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
     function redeemRequestHybridDiff(
         uint256 leftoverAmount,
         uint256 instantShare,

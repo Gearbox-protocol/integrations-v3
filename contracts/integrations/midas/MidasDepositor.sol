@@ -51,6 +51,11 @@ contract MidasDepositor {
     /// @notice Referrer ID used for deposits
     bytes32 public immutable referrerId;
 
+    /// @notice Whether the deposit request was made with a non-zero instant share (hybrid)
+    /// @dev Hybrid requests are tracked because, in `Average` pricing mode, their valuation depends on the instant part
+    ///      that was minted to the original account, so they must not change hands
+    bool public isHybrid;
+
     /// @notice The request ID for the deposit request
     uint256 public requestId;
 
@@ -77,7 +82,7 @@ contract MidasDepositor {
     /// @param _tokenIn Address of the payment token deposited into Midas
     /// @param _referrerId Referrer ID used for deposits
     /// @param _pricingMode Pricing mode of pending deposit requests: the initial request rate in `Initial`,
-    ///        the live mToken rate in `Live` and `Average`
+    ///        the live mToken rate in `Live`, and the live rate net of the instant part in `Average`
     constructor(address _midasDepositVault, address _tokenIn, bytes32 _referrerId, MidasPricingMode _pricingMode) {
         gateway = msg.sender;
         midasDepositVault = _midasDepositVault;
@@ -124,6 +129,7 @@ contract MidasDepositor {
                 tokenIn, amountTokenE18, referrerId, address(this), instantShare, minReceiveAmountInstantShare, account
             );
         alreadyRequested = true;
+        isHybrid = true;
         depositStartTimestamp = block.timestamp;
         _sweepTokenIn();
     }
@@ -142,16 +148,28 @@ contract MidasDepositor {
     /// @notice Returns the expected amount of mToken for the pending deposit request
     /// @dev Drops to zero as soon as Midas approves or rejects the request. On approval the value reappears as a
     ///      claimable mToken balance; on rejection Midas returns nothing.
-    /// @dev Uses the live mToken data feed in `Live` and `Average` pricing modes, otherwise (`Initial`) the initial
-    ///      `tokenOutRate` from the request.
+    /// @dev In `Initial` pricing mode, uses the initial `tokenOutRate` from the request. In `Live` mode, uses the live
+    ///      mToken data feed rate. In `Average` mode, applies the live rate to the whole request (instant and delayed
+    ///      parts) and subtracts the mToken amount of the instant part at the initial rate, same as Midas does when
+    ///      approving a request with `isAvgRate = true`; returns 0 if the instant part is already worth more than the
+    ///      total.
     /// @dev `usdAmountWithoutFees` is the amount of the deposited token already multiplied by tokenInRate - deposit
     ///      vaults store the input amount in this format, unlike redemption vaults. Hence we simply divide that amount
     ///      by the mToken rate to get the expected output amount.
     function pendingTokenOutAmount() external view returns (uint256) {
-        (,, DepositStatus status,, uint256 usdAmountWithoutFees, uint256 tokenOutRate,,,) =
-            IMidasDepositVault(midasDepositVault).mintRequests(requestId);
+        (
+            ,,
+            DepositStatus status,,
+            uint256 usdAmountWithoutFees,
+            uint256 tokenOutRate,
+            uint256 depositedInstantUsdAmount,,
+        ) = IMidasDepositVault(midasDepositVault).mintRequests(requestId);
 
         if (status != DepositStatus.PENDING) return 0;
+
+        if (pricingMode == MidasPricingMode.Average) {
+            return _calculateAveragePendingAmount(usdAmountWithoutFees, depositedInstantUsdAmount, tokenOutRate);
+        }
 
         uint256 mTokenRate = tokenOutRate;
         if (mTokenDataFeed != address(0)) {
@@ -166,6 +184,27 @@ contract MidasDepositor {
     /// @dev Simply the balance: Midas settles by minting mToken here, with no callback to hook into
     function claimableTokenOutAmount() external view returns (uint256) {
         return IERC20(mToken).balanceOf(address(this));
+    }
+
+    /// @dev Calculates the amount of mToken for the delayed part of a request in `Average` pricing mode
+    /// @param usdAmountWithoutFees USD value of the delayed part of the request, without fees
+    /// @param depositedInstantUsdAmount USD value of the instant part of the request, without fees
+    /// @param initialMTokenRate mToken rate stored on the request
+    /// @return Amount of mToken, or 0 if the instant part is already worth at least the total
+    function _calculateAveragePendingAmount(
+        uint256 usdAmountWithoutFees,
+        uint256 depositedInstantUsdAmount,
+        uint256 initialMTokenRate
+    ) internal view returns (uint256) {
+        uint256 liveRate = IMidasDataFeed(mTokenDataFeed).getDataInBase18();
+        if (liveRate == 0) return 0;
+
+        uint256 targetTotalMTokenAmount = ((usdAmountWithoutFees + depositedInstantUsdAmount) * 1e18) / liveRate;
+        uint256 instantPartMTokenAmount = (depositedInstantUsdAmount * 1e18) / initialMTokenRate;
+
+        if (targetTotalMTokenAmount <= instantPartMTokenAmount) return 0;
+
+        return targetTotalMTokenAmount - instantPartMTokenAmount;
     }
 
     /// @dev Returns any payment token left here to the account

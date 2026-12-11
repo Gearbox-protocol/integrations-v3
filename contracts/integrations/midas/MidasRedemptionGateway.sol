@@ -93,8 +93,8 @@ contract MidasRedemptionGateway is
     /// @param _allowedMarketConfigurator Address of the market configurator of credit accounts that are allowed to interact with the gateway
     /// @param _expectedRedemptionDuration Expected duration of a redemption request (for informational purposes)
     /// @param _withDelayedWithdrawals Whether to deploy a redemption phantom token for delayed withdrawals
-    /// @param _pricingMode Pricing mode of pending redemption requests (initial rate, live rate, or live rate with
-    ///        hybrid requests disabled)
+    /// @param _pricingMode Pricing mode of pending redemption requests (initial rate, live rate, or live rate net of
+    ///        the instant part of hybrid requests)
     /// @param _transferMaster Address of an existing transfer master (liquidator) to use; if zero, a new
     ///        `MidasLiquidator` is deployed for this gateway
     /// @param _addressProvider Address of the Gearbox AddressProviderV3
@@ -158,18 +158,13 @@ contract MidasRedemptionGateway is
     /// @param extraData Additional redemption data to log
     /// @dev Every request gets its own redeemer clone, since Midas settles requests independently and a redeemer
     ///      can only ever hold one of them
-    /// @dev Reverts in `MidasPricingMode.Average`: the delayed part of a hybrid request only covers the difference
-    ///      between the instant part and the target total amount, so it cannot be safely priced
+    /// @dev The redeemer is marked as hybrid, so in `MidasPricingMode.Average` it cannot be transferred
     function requestRedeemHybrid(
         uint256 amountMTokenIn,
         uint256 instantShare,
         uint256 minReceiveAmountInstantShare,
         bytes calldata extraData
     ) external nonReentrant onlyEligibleAccount {
-        if (pricingMode == MidasPricingMode.Average) {
-            revert HybridRequestsDisabledException();
-        }
-
         address redeemer = _makeNewRedeemerForAccount(msg.sender);
 
         IERC20(mToken).safeTransferFrom(msg.sender, redeemer, amountMTokenIn);
@@ -233,12 +228,15 @@ contract MidasRedemptionGateway is
     /// @param newAccount The new account to transfer the redeemer to
     /// @dev Can only be used when account transfers are unlocked for a specific account - usually during liquidations
     /// @dev The redeemer is removed forever from pending redeemers, which means it can only be transferred once
+    /// @dev Redeemers with hybrid requests cannot be transferred in `MidasPricingMode.Average`, since their valuation
+    ///      depends on the instant part already paid out to the original account
     /// @dev Transfers to self and to the zero address are rejected: both would drop the redeemer from the pending
     ///      set with no way back, silently removing the position from collateral valuation
     function transferRedeemer(address redeemer, address newAccount) external nonReentrant onlyEligibleAccount {
         if (
             newAccount == msg.sender || newAccount == address(0)
                 || !accountToPendingRedeemers[msg.sender].contains(redeemer)
+                || (pricingMode == MidasPricingMode.Average && MidasRedeemer(redeemer).isHybrid())
                 || !IMidasTransferMaster(transferMaster).isTransferAllowed(msg.sender)
         ) {
             revert RedeemerTransferNotAllowedException();

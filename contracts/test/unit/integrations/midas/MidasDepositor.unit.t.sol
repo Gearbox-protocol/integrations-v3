@@ -262,22 +262,77 @@ contract MidasDepositorUnitTest is Test {
         assertEq(initialRateDepositor.pendingTokenOutAmount(), 100e18, "Should use initial request rate");
     }
 
-    /// @notice U:[MID-D-7A]: `Average` mode prices pending requests by the live feed rate, same as `Live`
-    function test_U_MID_D_07A_pendingTokenOutAmount_uses_live_rate_in_average_mode() public {
+    /// @notice U:[MID-D-7A]: `Average` mode values the delayed part as the live-rate total net of the instant part
+    function test_U_MID_D_07A_pendingTokenOutAmount_average_mode_hybrid() public {
+        MidasDepositor averageDepositor =
+            new MidasDepositor(address(vault), tokenIn, REFERRER_ID, MidasPricingMode.Average);
+        averageDepositor.setAccount(account);
+        deal(tokenIn, address(averageDepositor), 100e18);
+        deal(mToken, address(vault), 100e18);
+        averageDepositor.requestDepositHybrid(100e18, 2_500, 0);
+
+        assertEq(uint8(averageDepositor.pricingMode()), uint8(MidasPricingMode.Average), "Incorrect pricing mode");
+        assertEq(averageDepositor.mTokenDataFeed(), address(dataFeed), "Feed should be set");
+
+        // 25e18 deposited instantly at the initial rate of 1e18, 75e18 left in the request
+        dataFeed.setRate(2e18);
+
+        // target = (75 + 25) / 2 = 50; instant part = 25 / 1 = 25; delayed part = 25
+        assertEq(averageDepositor.pendingTokenOutAmount(), 25e18, "Should be live-rate total net of instant part");
+
+        // `Live` mode would value the delayed part by the live rate alone: 75 / 2 = 37.5
+        MidasDepositor liveDepositor = new MidasDepositor(address(vault), tokenIn, REFERRER_ID, MidasPricingMode.Live);
+        liveDepositor.setAccount(account);
+        deal(tokenIn, address(liveDepositor), 100e18);
+        liveDepositor.requestDepositHybrid(100e18, 2_500, 0);
+        assertEq(liveDepositor.pendingTokenOutAmount(), 37.5e18, "Live mode should ignore the instant part");
+    }
+
+    /// @notice U:[MID-D-7B]: `Average` mode returns 0 when the instant part is worth at least the total
+    function test_U_MID_D_07B_pendingTokenOutAmount_average_mode_returns_zero_when_instant_exceeds_total() public {
+        MidasDepositor averageDepositor =
+            new MidasDepositor(address(vault), tokenIn, REFERRER_ID, MidasPricingMode.Average);
+        averageDepositor.setAccount(account);
+        deal(tokenIn, address(averageDepositor), 100e18);
+        deal(mToken, address(vault), 100e18);
+        averageDepositor.requestDepositHybrid(100e18, 2_500, 0);
+
+        // target = 100 / 4 = 25, instant part = 25
+        dataFeed.setRate(4e18);
+        assertEq(averageDepositor.pendingTokenOutAmount(), 0, "Should be 0 when target equals instant part");
+
+        dataFeed.setRate(10e18);
+        assertEq(averageDepositor.pendingTokenOutAmount(), 0, "Should be 0 when target is below instant part");
+
+        dataFeed.setRate(0);
+        assertEq(averageDepositor.pendingTokenOutAmount(), 0, "Should be 0 for zero rate");
+    }
+
+    /// @notice U:[MID-D-7C]: `Average` mode with no instant part equals `Live` mode
+    function test_U_MID_D_07C_pendingTokenOutAmount_average_mode_plain_request_equals_live() public {
         MidasDepositor averageDepositor =
             new MidasDepositor(address(vault), tokenIn, REFERRER_ID, MidasPricingMode.Average);
         averageDepositor.setAccount(account);
         deal(tokenIn, address(averageDepositor), 100e18);
         averageDepositor.requestDeposit(100e18);
 
-        assertEq(uint8(averageDepositor.pricingMode()), uint8(MidasPricingMode.Average), "Incorrect pricing mode");
-        assertEq(averageDepositor.mTokenDataFeed(), address(dataFeed), "Feed should be set");
-
-        vault.setRates(1, 100e18, 1e18);
         dataFeed.setRate(2e18);
-
-        // 100e18 * 1e18 / 2e18 = 50e18
         assertEq(averageDepositor.pendingTokenOutAmount(), 50e18, "Should use live rate");
+    }
+
+    /// @notice U:[MID-D-4A]: `isHybrid` is set only by hybrid requests
+    function test_U_MID_D_04A_isHybrid_is_set_only_by_hybrid_requests() public {
+        assertFalse(depositor.isHybrid(), "Should not be hybrid before requesting");
+
+        deal(tokenIn, address(depositor), 100e18);
+        depositor.requestDeposit(100e18);
+        assertFalse(depositor.isHybrid(), "Plain request should not be hybrid");
+
+        MidasDepositor hybridDepositor = new MidasDepositor(address(vault), tokenIn, REFERRER_ID, MidasPricingMode.Live);
+        hybridDepositor.setAccount(account);
+        deal(tokenIn, address(hybridDepositor), 100e18);
+        hybridDepositor.requestDepositHybrid(100e18, 0, 0);
+        assertTrue(hybridDepositor.isHybrid(), "Hybrid request should be marked, even with zero instant share");
     }
 
     /// @notice U:[MID-D-8]: `claimableTokenOutAmount` returns the depositor's mToken balance

@@ -88,8 +88,8 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     /// @param _allowedMarketConfigurator Address of the market configurator of credit accounts that are allowed to interact with the gateway
     /// @param _expectedDepositDuration Expected duration of a deposit request (for informational purposes)
     /// @param _withDelayedDeposits Whether to deploy a deposit phantom token for delayed deposits
-    /// @param _pricingMode Pricing mode of pending deposit requests (initial rate, live rate, or live rate with
-    ///        hybrid requests disabled)
+    /// @param _pricingMode Pricing mode of pending deposit requests (initial rate, live rate, or live rate net of
+    ///        the instant part of hybrid requests)
     /// @param _transferMaster Address of an existing transfer master (liquidator) to use; if zero, a new
     ///        `MidasLiquidator` is deployed for this gateway
     /// @param _addressProvider Address of the Gearbox AddressProviderV3
@@ -159,18 +159,13 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     /// @param extraData Additional deposit data to log
     /// @dev Every request gets its own depositor clone, since Midas settles requests independently and a depositor
     ///      can only ever hold one of them
-    /// @dev Reverts in `MidasPricingMode.Average`: the delayed part of a hybrid request only covers the difference
-    ///      between the instant part and the target total amount, so it cannot be safely priced
+    /// @dev The depositor is marked as hybrid, so in `MidasPricingMode.Average` it cannot be transferred
     function requestDepositHybrid(
         uint256 amountTokenIn,
         uint256 instantShare,
         uint256 minReceiveAmountInstantShare,
         bytes calldata extraData
     ) external nonReentrant onlyEligibleAccount {
-        if (pricingMode == MidasPricingMode.Average) {
-            revert HybridRequestsDisabledException();
-        }
-
         address depositor = _makeNewDepositorForAccount(msg.sender);
 
         IERC20(tokenIn).safeTransferFrom(msg.sender, depositor, amountTokenIn);
@@ -234,12 +229,15 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     /// @param newAccount The new account to transfer the depositor to
     /// @dev Can only be used when account transfers are unlocked for a specific account - usually during liquidations
     /// @dev The depositor is removed forever from pending depositors, which means it can only be transferred once
+    /// @dev Depositors with hybrid requests cannot be transferred in `MidasPricingMode.Average`, since their valuation
+    ///      depends on the instant part already minted to the original account
     /// @dev Transfers to self and to the zero address are rejected: both would drop the depositor from the pending
     ///      set with no way back, silently removing the position from collateral valuation
     function transferDepositor(address depositor, address newAccount) external nonReentrant onlyEligibleAccount {
         if (
             newAccount == msg.sender || newAccount == address(0)
                 || !accountToPendingDepositors[msg.sender].contains(depositor)
+                || (pricingMode == MidasPricingMode.Average && MidasDepositor(depositor).isHybrid())
                 || !IMidasTransferMaster(transferMaster).isTransferAllowed(msg.sender)
         ) {
             revert DepositorTransferNotAllowedException();

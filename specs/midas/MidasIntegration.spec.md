@@ -94,7 +94,7 @@ Redemption request status (from Midas vault `redeemRequests`):
 
 Security and pricing rationale:
 
-- In `Live` and `Average` modes, pending valuation uses the **current** mToken data feed rate, so collateral tracks live mToken pricing rather than a frozen snapshot; in `Initial` mode it uses the mToken rate stored on the request.
+- In `Live` and `Average` modes, pending valuation uses the **current** mToken data feed rate, so collateral tracks live mToken pricing rather than a frozen snapshot; in `Initial` mode it uses the mToken rate stored on the request. `Average` additionally nets out the instant part of hybrid requests (see "Pricing modes").
 - `tokenOutRate` is fixed at request time from the vault request record.
 - Claimable amount is always the actual on-chain balance, so already-received settlement is never understated.
 - Request-level separation prevents cross-request state contamination and enables selective transfer/liquidation.
@@ -145,7 +145,7 @@ Key behavior:
 - `pendingAndClaimableTokenOutAmounts(account)`: sums pending and claimable across pending redeemers.
 - `requestRedeemHybrid(amountMTokenIn, instantShare, minReceiveAmountInstantShare, extraData)`:
   - same as `requestRedeem`, but `instantShare` of the amount is redeemed instantly to the caller and the rest is requested through a new redeemer,
-  - reverts with `HybridRequestsDisabledException` when `pricingMode == Average`.
+  - the redeemer is marked `isHybrid`, which makes it non-transferable when `pricingMode == Average`.
 - Hard limit of `MAX_PENDING_REDEEMERS_PER_ACCOUNT` (10) pending redeemers per account.
 - Constructor deploys `MidasRedeemer` (master clone implementation), `MidasLiquidator` (set as `transferMaster`; skipped if a non-zero `_transferMaster` is passed, in which case that address is used instead), and optionally `MidasRedemptionVaultPhantomToken` when `withDelayedWithdrawals` is true.
 
@@ -153,8 +153,12 @@ Pricing modes (`MidasPricingMode`, immutable on the gateway and passed to the re
 
 - `Initial`: pending requests are valued at the mToken rate stored on the request when it was created. No data feed is read.
 - `Live`: pending requests are valued at the current mToken rate from the vault's mToken data feed.
-- `Average`: valued exactly like `Live`, but hybrid requests (`requestRedeemHybrid` / `requestDepositHybrid`) are disabled and revert with `HybridRequestsDisabledException`.
-  - Reasoning: in a hybrid request, the delayed part only covers the difference between the instant part and the target total, so it cannot be priced safely under a rate-averaging scheme. Hybrid requests are therefore blocked, and for fully-delayed requests `Average` is equivalent to `Live`.
+- `Average`: mirrors how Midas approves hybrid requests with `isAvgRate = true`, using the live mToken rate as the average rate. The whole request (instant part plus delayed part) is valued at the live rate, and the value already received for the instant part at the initial rate stored on the request is subtracted:
+  - redemption: `((amountMToken + amountMTokenInstant) * liveRate - amountMTokenInstant * initialMTokenRate) / tokenOutRate`,
+  - deposit: `(usdAmountWithoutFees + depositedInstantUsdAmount) / liveRate - depositedInstantUsdAmount / initialTokenOutRate`.
+  - If the instant part is already worth at least the total, the delayed part is valued at 0 (Midas itself cannot approve such a request on the avg path).
+  - For requests without an instant part this is equivalent to `Live`.
+  - Redeemers / depositors created through a hybrid request are recorded (`isHybrid`, set whenever a hybrid function is called, even with a zero instant share) and **cannot be transferred** in this mode (`transferRedeemer` / `transferDepositor` revert with the usual transfer-not-allowed errors), since their valuation depends on the instant part paid out to the original account; this stops liquidators from taking such positions. Transfers of hybrid redeemers / depositors are unrestricted in `Initial` and `Live`.
 - The same modes apply to `MidasDepositGateway` / `MidasDepositor` (the value of a pending deposit is converted to mToken instead of quote token).
 - The check is enforced only at the gateway; adapters simply bubble up the revert.
 

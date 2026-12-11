@@ -28,8 +28,6 @@ interface IMidasDepositGateway is IVersion, ICAChecker, IRedemptionLogging {
     error InsufficientBalanceException();
     /// @dev Thrown when attempting to request a greenlist in a non-permissioned mode
     error GreenlistRequestedInNonPermissionedModeException();
-    /// @dev Thrown when attempting to make a hybrid request in a pricing mode that does not support them
-    error HybridRequestsDisabledException();
 
     /// @notice Address of the mToken
     function mToken() external view returns (address);
@@ -71,7 +69,6 @@ interface IMidasDepositGateway is IVersion, ICAChecker, IRedemptionLogging {
     /// @param instantShare Fraction (in bp) of the amount to deposit instantly
     /// @param minReceiveAmountInstantShare Minimum amount of mToken to receive for the instant share
     /// @param extraData Additional deposit data to log
-    /// @dev Reverts with `HybridRequestsDisabledException` in `MidasPricingMode.Average`
     function requestDepositHybrid(
         uint256 amountTokenIn,
         uint256 instantShare,

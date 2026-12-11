@@ -48,6 +48,11 @@ contract MidasRedeemer {
     /// @notice Address of the quote token redeemed from Midas
     address public immutable quoteToken;
 
+    /// @notice Whether the redemption request was made with a non-zero instant share (hybrid)
+    /// @dev Hybrid requests are tracked because, in `Average` pricing mode, their valuation depends on the instant part
+    ///      that was paid out to the original account, so they must not change hands
+    bool public isHybrid;
+
     /// @notice The request ID for the redemption request
     uint256 public requestId;
 
@@ -73,7 +78,7 @@ contract MidasRedeemer {
     /// @param _midasRedemptionVault Address of the Midas Redemption Vault
     /// @param _quoteToken Address of the quote token redeemed from Midas
     /// @param _pricingMode Pricing mode of pending redemption requests: the initial request rate in `Initial`,
-    ///        the live mToken rate in `Live` and `Average`
+    ///        the live mToken rate in `Live`, and the live rate net of the instant part in `Average`
     constructor(address _midasRedemptionVault, address _quoteToken, MidasPricingMode _pricingMode) {
         gateway = msg.sender;
         midasRedemptionVault = _midasRedemptionVault;
@@ -117,6 +122,7 @@ contract MidasRedeemer {
                 quoteToken, amountMTokenIn, address(this), instantShare, minReceiveAmountInstantShare, account
             );
         alreadyRequested = true;
+        isHybrid = true;
         redemptionStartTimestamp = block.timestamp;
         _sweepMToken();
     }
@@ -135,13 +141,25 @@ contract MidasRedeemer {
     /// @notice Returns the expected amount of quote token for the pending redemption request
     /// @dev Drops to zero as soon as Midas approves or rejects the request. On approval the value reappears as a
     ///      claimable balance; on rejection Midas returns nothing.
-    /// @dev Uses the live mToken data feed in `Live` and `Average` pricing modes, otherwise (`Initial`) the initial
-    ///      `mTokenRate` from the request.
+    /// @dev In `Initial` pricing mode, uses the initial `mTokenRate` from the request. In `Live` mode, uses the live
+    ///      mToken data feed rate. In `Average` mode, applies the live rate to the whole request (instant and delayed
+    ///      parts) and subtracts the value of the instant part at the initial rate, same as Midas does when approving
+    ///      a request with `isAvgRate = true`; returns 0 if the instant part is already worth more than the total.
     function pendingTokenOutAmount() external view returns (uint256) {
-        (,, RedemptionStatus status,, uint256 amountMToken, uint256 mTokenRate, uint256 tokenOutRate,,,) =
-            IMidasRedemptionVault(midasRedemptionVault).redeemRequests(requestId);
+        (
+            ,,
+            RedemptionStatus status,,
+            uint256 amountMToken,
+            uint256 mTokenRate,
+            uint256 tokenOutRate,
+            uint256 amountMTokenInstant,,
+        ) = IMidasRedemptionVault(midasRedemptionVault).redeemRequests(requestId);
 
         if (status != RedemptionStatus.PENDING) return 0;
+
+        if (pricingMode == MidasPricingMode.Average) {
+            return _calculateAveragePendingAmount(amountMToken, amountMTokenInstant, mTokenRate, tokenOutRate);
+        }
 
         if (mTokenDataFeed != address(0)) {
             mTokenRate = IMidasDataFeed(mTokenDataFeed).getDataInBase18();
@@ -166,6 +184,28 @@ contract MidasRedeemer {
         uint256 amount1e18 = (amountMTokenIn * mTokenRate) / tokenOutRate;
 
         return MidasDecimals.fromE18(quoteToken, amount1e18);
+    }
+
+    /// @dev Calculates the value of the delayed part of a request in `Average` pricing mode
+    /// @param amountMToken Amount of mToken in the delayed part of the request
+    /// @param amountMTokenInstant Amount of mToken that was redeemed instantly
+    /// @param initialMTokenRate mToken rate stored on the request
+    /// @param tokenOutRate Quote token rate stored on the request
+    /// @return Amount of quote token in its native decimals, or 0 if the instant part is worth at least the total
+    function _calculateAveragePendingAmount(
+        uint256 amountMToken,
+        uint256 amountMTokenInstant,
+        uint256 initialMTokenRate,
+        uint256 tokenOutRate
+    ) internal view returns (uint256) {
+        uint256 liveRate = IMidasDataFeed(mTokenDataFeed).getDataInBase18();
+
+        uint256 targetTotalValue = ((amountMToken + amountMTokenInstant) * liveRate) / 1e18;
+        uint256 instantPartValue = (amountMTokenInstant * initialMTokenRate) / 1e18;
+
+        if (targetTotalValue <= instantPartValue) return 0;
+
+        return MidasDecimals.fromE18(quoteToken, ((targetTotalValue - instantPartValue) * 1e18) / tokenOutRate);
     }
 
     /// @dev Returns any mToken left here to the account. A redeemer may have leftover mToken if Midas does not

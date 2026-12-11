@@ -450,24 +450,9 @@ contract MidasRedemptionGatewayUnitTest is Test {
         assertEq(g.transferMaster(), providedMaster, "Should use the provided transfer master");
     }
 
-    /// @notice U:[MID-G-8A]: Hybrid requests are rejected in `Average` pricing mode
-    function test_U_MID_G_08A_requestRedeemHybrid_reverts_in_average_mode() public {
-        MidasRedemptionGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
-
-        deal(mToken, address(account), 100e18);
-        account.approveToken(mToken, address(g), 100e18);
-
-        vm.prank(address(account));
-        vm.expectRevert(IMidasRedemptionGateway.HybridRequestsDisabledException.selector);
-        g.requestRedeemHybrid(100e18, 2_500, 20e18, "");
-
-        assertEq(g.pendingRedeemers(address(account)).length, 0, "No redeemer should be created");
-        assertEq(IERC20(mToken).balanceOf(address(account)), 100e18, "mToken should not be spent");
-    }
-
-    /// @notice U:[MID-G-8B]: Hybrid requests work in `Initial` and `Live` pricing modes
-    function test_U_MID_G_08B_requestRedeemHybrid_works_in_initial_and_live_modes() public {
-        MidasPricingMode[2] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live];
+    /// @notice U:[MID-G-8A]: Hybrid requests work in all pricing modes and mark the redeemer as hybrid
+    function test_U_MID_G_08A_requestRedeemHybrid_works_in_all_modes() public {
+        MidasPricingMode[3] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live, MidasPricingMode.Average];
 
         for (uint256 i; i < modes.length; ++i) {
             MidasRedemptionGateway g = _deployGatewayWithPricingMode(modes[i]);
@@ -482,8 +467,21 @@ contract MidasRedemptionGatewayUnitTest is Test {
             g.requestRedeemHybrid(100e18, 2_500, 20e18, "");
 
             assertEq(IERC20(quoteToken).balanceOf(caller), 25e18, "CA should receive instant share");
-            assertEq(g.pendingRedeemers(caller).length, 1, "Should keep delayed redeemer");
+            address[] memory redeemers = g.pendingRedeemers(caller);
+            assertEq(redeemers.length, 1, "Should keep delayed redeemer");
+            assertTrue(MidasRedeemer(redeemers[0]).isHybrid(), "Redeemer should be marked as hybrid");
         }
+    }
+
+    /// @notice U:[MID-G-8B]: Plain requests do not mark the redeemer as hybrid
+    function test_U_MID_G_08B_requestRedeem_does_not_mark_redeemer_as_hybrid() public {
+        deal(mToken, address(account), 100e18);
+        account.approveToken(mToken, address(gateway), 100e18);
+
+        vm.prank(address(account));
+        gateway.requestRedeem(100e18, "");
+
+        assertFalse(MidasRedeemer(gateway.pendingRedeemers(address(account))[0]).isHybrid(), "Should not be hybrid");
     }
 
     /// @notice U:[MID-G-2A]: Constructor reads access control from the redemption vault
@@ -701,6 +699,66 @@ contract MidasRedemptionGatewayUnitTest is Test {
         vm.prank(newAccount);
         gateway.withdrawFromRedeemer(redeemer, 50e18);
         assertEq(IERC20(quoteToken).balanceOf(newAccount), 50e18, "New account did not receive quote token");
+    }
+
+    function _requestAndUnlock(MidasRedemptionGateway g, bool hybrid) internal returns (address redeemer) {
+        deal(mToken, address(account), 100e18);
+        deal(quoteToken, address(redemptionVault), 100e18);
+        account.approveToken(mToken, address(g), 100e18);
+
+        vm.prank(address(account));
+        if (hybrid) {
+            g.requestRedeemHybrid(100e18, 2_500, 20e18, "");
+        } else {
+            g.requestRedeem(100e18, "");
+        }
+
+        redeemer = g.pendingRedeemers(address(account))[0];
+
+        // Slot 0 packs the reentrancy status with `MidasLiquidator.transferableRedeemerOwner`
+        vm.store(
+            g.transferMaster(),
+            bytes32(uint256(0)),
+            bytes32(uint256(uint8(1)) | (uint256(uint160(address(account))) << 8))
+        );
+    }
+
+    /// @notice U:[MID-G-11A]: Hybrid redeemers cannot be transferred in `Average` mode
+    function test_U_MID_G_11A_transferRedeemer_reverts_for_hybrid_in_average_mode() public {
+        MidasRedemptionGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        address redeemer = _requestAndUnlock(g, true);
+
+        vm.prank(address(account));
+        vm.expectRevert(IMidasRedemptionGateway.RedeemerTransferNotAllowedException.selector);
+        g.transferRedeemer(redeemer, newAccount);
+
+        assertEq(g.pendingRedeemers(address(account)).length, 1, "Redeemer should stay with the account");
+    }
+
+    /// @notice U:[MID-G-11B]: Non-hybrid redeemers can be transferred in `Average` mode
+    function test_U_MID_G_11B_transferRedeemer_works_for_plain_in_average_mode() public {
+        MidasRedemptionGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        address redeemer = _requestAndUnlock(g, false);
+
+        vm.prank(address(account));
+        g.transferRedeemer(redeemer, newAccount);
+
+        assertEq(MidasRedeemer(redeemer).account(), newAccount, "Redeemer account not updated");
+    }
+
+    /// @notice U:[MID-G-11C]: Hybrid redeemers can be transferred in `Initial` and `Live` modes
+    function test_U_MID_G_11C_transferRedeemer_works_for_hybrid_in_non_average_modes() public {
+        MidasPricingMode[2] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live];
+
+        for (uint256 i; i < modes.length; ++i) {
+            MidasRedemptionGateway g = _deployGatewayWithPricingMode(modes[i]);
+            address redeemer = _requestAndUnlock(g, true);
+
+            vm.prank(address(account));
+            g.transferRedeemer(redeemer, newAccount);
+
+            assertEq(MidasRedeemer(redeemer).account(), newAccount, "Redeemer account not updated");
+        }
     }
 
     /// @notice U:[MID-G-12]: `transferRedeemer` reverts when transfer not allowed

@@ -345,35 +345,38 @@ contract MidasDepositGatewayUnitTest is Test {
         assertEq(gateway.pendingDepositors(creditAccount).length, 1, "Should keep delayed depositor");
     }
 
-    /// @notice U:[MID-DG-3A]: Hybrid deposits are rejected in `Average` pricing mode
-    function test_U_MID_DG_03A_requestDepositHybrid_reverts_in_average_mode() public {
-        MidasDepositGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+    /// @notice U:[MID-DG-3A]: Hybrid deposits work in all pricing modes and mark the depositor as hybrid
+    function test_U_MID_DG_03A_requestDepositHybrid_works_in_all_modes() public {
+        MidasPricingMode[3] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live, MidasPricingMode.Average];
 
-        deal(tokenIn, creditAccount, 100e18);
-        deal(mToken, address(depositVault), 100e18);
-        CreditAccountMock(creditAccount).approveToken(tokenIn, address(g), type(uint256).max);
+        for (uint256 i; i < modes.length; ++i) {
+            MidasDepositGateway g = _deployGatewayWithPricingMode(modes[i]);
+            address caller = address(new CreditAccountMock(creditManager));
+            CreditManagerMock(creditManager).setBorrower(caller, borrower);
 
-        vm.prank(creditAccount);
-        vm.expectRevert(IMidasDepositGateway.HybridRequestsDisabledException.selector);
-        g.requestDepositHybrid(100e18, 2_500, 20e18, "");
+            deal(tokenIn, caller, 100e18);
+            deal(mToken, address(depositVault), 100e18);
+            CreditAccountMock(caller).approveToken(tokenIn, address(g), type(uint256).max);
 
-        assertEq(g.pendingDepositors(creditAccount).length, 0, "No depositor should be created");
-        assertEq(IERC20(tokenIn).balanceOf(creditAccount), 100e18, "Payment token should not be spent");
+            vm.prank(caller);
+            g.requestDepositHybrid(100e18, 2_500, 20e18, "");
+
+            assertEq(IERC20(mToken).balanceOf(caller), 25e18, "CA should receive instant mToken");
+            address[] memory depositors = g.pendingDepositors(caller);
+            assertEq(depositors.length, 1, "Should keep delayed depositor");
+            assertTrue(MidasDepositor(depositors[0]).isHybrid(), "Depositor should be marked as hybrid");
+        }
     }
 
-    /// @notice U:[MID-DG-3B]: Hybrid deposits work in `Initial` pricing mode
-    function test_U_MID_DG_03B_requestDepositHybrid_works_in_initial_mode() public {
-        MidasDepositGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Initial);
-
+    /// @notice U:[MID-DG-3B]: Plain requests do not mark the depositor as hybrid
+    function test_U_MID_DG_03B_requestDeposit_does_not_mark_depositor_as_hybrid() public {
         deal(tokenIn, creditAccount, 100e18);
-        deal(mToken, address(depositVault), 100e18);
-        CreditAccountMock(creditAccount).approveToken(tokenIn, address(g), type(uint256).max);
+        CreditAccountMock(creditAccount).approveToken(tokenIn, address(gateway), type(uint256).max);
 
         vm.prank(creditAccount);
-        g.requestDepositHybrid(100e18, 2_500, 20e18, "");
+        gateway.requestDeposit(100e18, "");
 
-        assertEq(IERC20(mToken).balanceOf(creditAccount), 25e18, "CA should receive instant mToken");
-        assertEq(g.pendingDepositors(creditAccount).length, 1, "Should keep delayed depositor");
+        assertFalse(MidasDepositor(gateway.pendingDepositors(creditAccount)[0]).isHybrid(), "Should not be hybrid");
     }
 
     /// @notice U:[MID-DG-4]: `withdraw` drains claimable mToken from depositors
@@ -418,6 +421,72 @@ contract MidasDepositGatewayUnitTest is Test {
         assertEq(gateway.pendingDepositors(creditAccount).length, 0, "Source should lose pending depositor");
         assertEq(MidasDepositor(depositor).account(), newAccount, "Depositor account not updated");
         assertEq(gateway.depositors(newAccount).length, 1, "Target should own depositor");
+    }
+
+    function _requestAndUnlock(MidasDepositGateway g, bool hybrid) internal returns (address depositor) {
+        deal(tokenIn, creditAccount, 100e18);
+        deal(mToken, address(depositVault), 100e18);
+        CreditAccountMock(creditAccount).approveToken(tokenIn, address(g), type(uint256).max);
+
+        vm.prank(creditAccount);
+        if (hybrid) {
+            g.requestDepositHybrid(100e18, 2_500, 20e18, "");
+        } else {
+            g.requestDeposit(100e18, "");
+        }
+
+        depositor = g.pendingDepositors(creditAccount)[0];
+
+        // Slot 0 packs the reentrancy status with `MidasLiquidator.transferableRedeemerOwner`
+        vm.store(
+            g.transferMaster(), bytes32(uint256(0)), bytes32(uint256(uint8(1)) | (uint256(uint160(creditAccount)) << 8))
+        );
+    }
+
+    function _newAccount() internal returns (address newAccount) {
+        newAccount = address(new CreditAccountMock(creditManager));
+        CreditManagerMock(creditManager).setBorrower(newAccount, borrower);
+    }
+
+    /// @notice U:[MID-DG-5A]: Hybrid depositors cannot be transferred in `Average` mode
+    function test_U_MID_DG_05A_transferDepositor_reverts_for_hybrid_in_average_mode() public {
+        MidasDepositGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        address depositor = _requestAndUnlock(g, true);
+        address newAccount = _newAccount();
+
+        vm.prank(creditAccount);
+        vm.expectRevert(IMidasDepositGateway.DepositorTransferNotAllowedException.selector);
+        g.transferDepositor(depositor, newAccount);
+
+        assertEq(g.pendingDepositors(creditAccount).length, 1, "Depositor should stay with the account");
+    }
+
+    /// @notice U:[MID-DG-5B]: Non-hybrid depositors can be transferred in `Average` mode
+    function test_U_MID_DG_05B_transferDepositor_works_for_plain_in_average_mode() public {
+        MidasDepositGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        address depositor = _requestAndUnlock(g, false);
+        address newAccount = _newAccount();
+
+        vm.prank(creditAccount);
+        g.transferDepositor(depositor, newAccount);
+
+        assertEq(MidasDepositor(depositor).account(), newAccount, "Depositor account not updated");
+    }
+
+    /// @notice U:[MID-DG-5C]: Hybrid depositors can be transferred in `Initial` and `Live` modes
+    function test_U_MID_DG_05C_transferDepositor_works_for_hybrid_in_non_average_modes() public {
+        MidasPricingMode[2] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live];
+
+        for (uint256 i; i < modes.length; ++i) {
+            MidasDepositGateway g = _deployGatewayWithPricingMode(modes[i]);
+            address depositor = _requestAndUnlock(g, true);
+            address newAccount = _newAccount();
+
+            vm.prank(creditAccount);
+            g.transferDepositor(depositor, newAccount);
+
+            assertEq(MidasDepositor(depositor).account(), newAccount, "Depositor account not updated");
+        }
     }
 
     /// @notice U:[MID-DG-6]: Non-eligible callers cannot request deposits

@@ -145,8 +145,7 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
     /// @param amountTokenIn Amount of payment token to deposit
     /// @param instantShare Fraction (in bp) of the amount to deposit instantly
     /// @param minReceiveAmountInstantShare Minimum amount of mToken to receive for the instant share
-    /// @dev Returns `true` to allow safe pricing for the deposit phantom token.
-    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
+    /// @dev Returns `true` to allow safe pricing for the deposit phantom token
     function depositRequestHybrid(uint256 amountTokenIn, uint256 instantShare, uint256 minReceiveAmountInstantShare)
         external
         override
@@ -163,8 +162,7 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
     /// @param instantShare Fraction (in bp) of the amount to deposit instantly
     /// @param minReceiveAmountInstantShare Minimum amount of mToken to receive for the instant share
     /// @param extraData Additional deposit data to log
-    /// @dev Returns `true` to allow safe pricing for the deposit phantom token.
-    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
+    /// @dev Returns `true` to allow safe pricing for the deposit phantom token
     function depositRequestHybrid(
         uint256 amountTokenIn,
         uint256 instantShare,
@@ -182,7 +180,6 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
     /// @dev Does nothing and returns `false` if the balance does not exceed `leftoverAmount`,
     ///      otherwise returns `true` to allow safe pricing for the deposit phantom token.
     ///      The minimum amount of mToken for the instant share is derived from `minInstantRateRAY`.
-    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
     function depositRequestHybridDiff(uint256 leftoverAmount, uint256 instantShare, uint256 minInstantRateRAY)
         external
         override
@@ -214,7 +211,6 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
     /// @dev Does nothing and returns `false` if the balance does not exceed `leftoverAmount`,
     ///      otherwise returns `true` to allow safe pricing for the deposit phantom token.
     ///      The minimum amount of mToken for the instant share is derived from `minInstantRateRAY`.
-    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
     function depositRequestHybridDiff(
         uint256 leftoverAmount,
         uint256 instantShare,
