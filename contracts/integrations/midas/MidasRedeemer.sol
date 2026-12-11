@@ -9,6 +9,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {MidasDecimals} from "./MidasDecimals.sol";
 import {IMidasRedemptionVault, RedemptionStatus} from "./interfaces/external/IMidasRedemptionVault.sol";
 import {IMidasDataFeed} from "./interfaces/external/IMidasDataFeed.sol";
+import {MidasPricingMode} from "./interfaces/IMidasRedemptionGateway.sol";
 
 /// @title Midas redeemer
 /// @notice Holds exactly one Midas redemption request on behalf of an account
@@ -35,8 +36,11 @@ contract MidasRedeemer {
     /// @notice The mToken redemption vault
     address public immutable midasRedemptionVault;
 
-    /// @notice The data feed for the mToken
+    /// @notice The data feed for the mToken, or zero address if pending requests are priced by the initial rate
     address public immutable mTokenDataFeed;
+
+    /// @notice Pricing mode of pending redemption requests
+    MidasPricingMode public immutable pricingMode;
 
     /// @notice Address of the mToken
     address public immutable mToken;
@@ -53,11 +57,13 @@ contract MidasRedeemer {
     /// @notice The timestamp when the redemption request was started
     uint256 public redemptionStartTimestamp;
 
+    /// @dev Reverts if a request has already been submitted through this contract
     modifier whenNotAlreadyRequested() {
         if (alreadyRequested) revert AlreadyRequestedException();
         _;
     }
 
+    /// @dev Reverts if the caller is not the gateway that deployed this contract
     modifier gatewayOnly() {
         if (msg.sender != gateway) revert CallerNotGatewayException();
         _;
@@ -66,12 +72,16 @@ contract MidasRedeemer {
     /// @notice Constructor
     /// @param _midasRedemptionVault Address of the Midas Redemption Vault
     /// @param _quoteToken Address of the quote token redeemed from Midas
-    constructor(address _midasRedemptionVault, address _quoteToken, bool _priceWithdrawalsByCurrentRate) {
+    /// @param _pricingMode Pricing mode of pending redemption requests: the initial request rate in `Initial`,
+    ///        the live mToken rate in `Live` and `Average`
+    constructor(address _midasRedemptionVault, address _quoteToken, MidasPricingMode _pricingMode) {
         gateway = msg.sender;
         midasRedemptionVault = _midasRedemptionVault;
         mToken = IMidasRedemptionVault(_midasRedemptionVault).mToken();
-        mTokenDataFeed =
-            _priceWithdrawalsByCurrentRate ? IMidasRedemptionVault(_midasRedemptionVault).mTokenDataFeed() : address(0);
+        pricingMode = _pricingMode;
+        mTokenDataFeed = _pricingMode == MidasPricingMode.Initial
+            ? address(0)
+            : IMidasRedemptionVault(_midasRedemptionVault).mTokenDataFeed();
         quoteToken = _quoteToken;
     }
 
@@ -94,7 +104,7 @@ contract MidasRedeemer {
     /// @notice Requests a redemption of mToken for quote token, with non-zero instant share
     /// @param amountMTokenIn Amount of mToken to redeem
     /// @param instantShare Fraction (in bp) of the amount to redeem instantly
-    /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share
+    /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share (in 18 decimal format)
     /// @dev Instant share is sent directly to `account`; delayed share recipient is this redeemer
     function requestRedeemHybrid(uint256 amountMTokenIn, uint256 instantShare, uint256 minReceiveAmountInstantShare)
         external
@@ -125,7 +135,7 @@ contract MidasRedeemer {
     /// @notice Returns the expected amount of quote token for the pending redemption request
     /// @dev Drops to zero as soon as Midas approves or rejects the request. On approval the value reappears as a
     ///      claimable balance; on rejection Midas returns nothing.
-    /// @dev Uses the live mToken data feed when configured (`_priceWithdrawalsByCurrentRate`), otherwise the initial
+    /// @dev Uses the live mToken data feed in `Live` and `Average` pricing modes, otherwise (`Initial`) the initial
     ///      `mTokenRate` from the request.
     function pendingTokenOutAmount() external view returns (uint256) {
         (,, RedemptionStatus status,, uint256 amountMToken, uint256 mTokenRate, uint256 tokenOutRate,,,) =

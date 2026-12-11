@@ -80,6 +80,9 @@ contract MidasAliasedLossPolicyV3 is AliasedLossPolicyV3 {
         return false;
     }
 
+    /// @dev Checks whether any pending redeemer of the credit account holds a rejected redemption request
+    /// @param gateway Midas redemption gateway
+    /// @param creditAccount Credit account to check
     function _hasRejectedRedemption(address gateway, address creditAccount) internal view returns (bool) {
         address vault = IMidasRedemptionGateway(gateway).midasRedemptionVault();
         address[] memory redeemers = IMidasRedemptionGateway(gateway).pendingRedeemers(creditAccount);
@@ -92,6 +95,9 @@ contract MidasAliasedLossPolicyV3 is AliasedLossPolicyV3 {
         return false;
     }
 
+    /// @dev Checks whether any pending depositor of the credit account holds a rejected deposit request
+    /// @param gateway Midas deposit gateway
+    /// @param creditAccount Credit account to check
     function _hasRejectedDeposit(address gateway, address creditAccount) internal view returns (bool) {
         address vault = IMidasDepositGateway(gateway).midasDepositVault();
         address[] memory depositors = IMidasDepositGateway(gateway).pendingDepositors(creditAccount);

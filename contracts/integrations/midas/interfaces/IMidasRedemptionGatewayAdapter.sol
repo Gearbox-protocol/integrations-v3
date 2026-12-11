@@ -9,6 +9,7 @@ import {IPhantomTokenAdapter} from "../../common/interfaces/IPhantomTokenAdapter
 /// @title Midas Redemption Gateway adapter interface
 /// @notice Delayed-redemption adapter for the Midas redemption gateway
 interface IMidasRedemptionGatewayAdapter is IAdapter, IPhantomTokenAdapter {
+    /// @notice Thrown when a delayed-flow function is called on an adapter whose gateway has no phantom token
     error PhantomTokenNotSetException();
 
     /// @notice Address of mToken
@@ -67,20 +68,20 @@ interface IMidasRedemptionGatewayAdapter is IAdapter, IPhantomTokenAdapter {
     /// @notice Requests a redemption of the entire mToken balance, except the specified amount, with part of redemption immediately fulfilled
     /// @param leftoverAmount Amount of mToken to keep in the account
     /// @param instantShare Fraction (in bp) of the amount to redeem instantly
-    /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share
-    function redeemRequestHybridDiff(uint256 leftoverAmount, uint256 instantShare, uint256 minReceiveAmountInstantShare)
+    /// @param minInstantRateRAY Minimum exchange rate from mToken to quote token for the instant share (RAY)
+    function redeemRequestHybridDiff(uint256 leftoverAmount, uint256 instantShare, uint256 minInstantRateRAY)
         external
         returns (bool);
 
     /// @notice Requests a redemption of the entire mToken balance, except the specified amount, with part of redemption immediately fulfilled
     /// @param leftoverAmount Amount of mToken to keep in the account
     /// @param instantShare Fraction (in bp) of the amount to redeem instantly
-    /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share
+    /// @param minInstantRateRAY Minimum exchange rate from mToken to quote token for the instant share (RAY)
     /// @param extraData Additional redemption data to log
     function redeemRequestHybridDiff(
         uint256 leftoverAmount,
         uint256 instantShare,
-        uint256 minReceiveAmountInstantShare,
+        uint256 minInstantRateRAY,
         bytes calldata extraData
     ) external returns (bool);
 

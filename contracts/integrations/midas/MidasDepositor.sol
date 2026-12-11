@@ -9,6 +9,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {MidasDecimals} from "./MidasDecimals.sol";
 import {IMidasDepositVault, DepositStatus} from "./interfaces/external/IMidasDepositVault.sol";
 import {IMidasDataFeed} from "./interfaces/external/IMidasDataFeed.sol";
+import {MidasPricingMode} from "./interfaces/IMidasRedemptionGateway.sol";
 
 /// @title Midas depositor
 /// @notice Holds exactly one Midas deposit request on behalf of an account
@@ -35,8 +36,11 @@ contract MidasDepositor {
     /// @notice The mToken deposit vault
     address public immutable midasDepositVault;
 
-    /// @notice The data feed for the mToken
+    /// @notice The data feed for the mToken, or zero address if pending requests are priced by the initial rate
     address public immutable mTokenDataFeed;
+
+    /// @notice Pricing mode of pending deposit requests
+    MidasPricingMode public immutable pricingMode;
 
     /// @notice Address of the mToken
     address public immutable mToken;
@@ -56,11 +60,13 @@ contract MidasDepositor {
     /// @notice The timestamp when the deposit request was started
     uint256 public depositStartTimestamp;
 
+    /// @dev Reverts if a request has already been submitted through this contract
     modifier whenNotAlreadyRequested() {
         if (alreadyRequested) revert AlreadyRequestedException();
         _;
     }
 
+    /// @dev Reverts if the caller is not the gateway that deployed this contract
     modifier gatewayOnly() {
         if (msg.sender != gateway) revert CallerNotGatewayException();
         _;
@@ -70,13 +76,16 @@ contract MidasDepositor {
     /// @param _midasDepositVault Address of the Midas Deposit Vault
     /// @param _tokenIn Address of the payment token deposited into Midas
     /// @param _referrerId Referrer ID used for deposits
-    /// @param _priceDepositsByCurrentRate Whether to price pending deposits by the live mToken rate
-    constructor(address _midasDepositVault, address _tokenIn, bytes32 _referrerId, bool _priceDepositsByCurrentRate) {
+    /// @param _pricingMode Pricing mode of pending deposit requests: the initial request rate in `Initial`,
+    ///        the live mToken rate in `Live` and `Average`
+    constructor(address _midasDepositVault, address _tokenIn, bytes32 _referrerId, MidasPricingMode _pricingMode) {
         gateway = msg.sender;
         midasDepositVault = _midasDepositVault;
         mToken = IMidasDepositVault(_midasDepositVault).mToken();
-        mTokenDataFeed =
-            _priceDepositsByCurrentRate ? IMidasDepositVault(_midasDepositVault).mTokenDataFeed() : address(0);
+        pricingMode = _pricingMode;
+        mTokenDataFeed = _pricingMode == MidasPricingMode.Initial
+            ? address(0)
+            : IMidasDepositVault(_midasDepositVault).mTokenDataFeed();
         tokenIn = _tokenIn;
         referrerId = _referrerId;
     }
@@ -133,7 +142,7 @@ contract MidasDepositor {
     /// @notice Returns the expected amount of mToken for the pending deposit request
     /// @dev Drops to zero as soon as Midas approves or rejects the request. On approval the value reappears as a
     ///      claimable mToken balance; on rejection Midas returns nothing.
-    /// @dev Uses the live mToken data feed when configured (`_priceDepositsByCurrentRate`), otherwise the initial
+    /// @dev Uses the live mToken data feed in `Live` and `Average` pricing modes, otherwise (`Initial`) the initial
     ///      `tokenOutRate` from the request.
     /// @dev `usdAmountWithoutFees` is the amount of the deposited token already multiplied by tokenInRate - deposit
     ///      vaults store the input amount in this format, unlike redemption vaults. Hence we simply divide that amount

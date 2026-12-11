@@ -9,6 +9,7 @@ import {ERC20Mock} from "@gearbox-protocol/core-v3/contracts/test/mocks/token/ER
 
 import {MidasRedeemer} from "../../../../integrations/midas/MidasRedeemer.sol";
 import {RedemptionStatus} from "../../../../integrations/midas/interfaces/external/IMidasRedemptionVault.sol";
+import {MidasPricingMode} from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
 
 contract MidasDataFeedMock {
     uint256 internal _rate;
@@ -137,7 +138,7 @@ contract MidasRedeemerUnitTest is Test {
         vault = new MidasRedemptionVaultMock(mToken, address(dataFeed));
 
         // gateway == address(this), since the redeemer records its deployer as the gateway
-        redeemer = new MidasRedeemer(address(vault), tokenOut18, true);
+        redeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Live);
         redeemer.setAccount(account);
     }
 
@@ -151,7 +152,10 @@ contract MidasRedeemerUnitTest is Test {
         assertEq(redeemer.account(), account, "Incorrect account");
         assertFalse(redeemer.alreadyRequested(), "Should not have requested yet");
 
-        MidasRedeemer initialRateRedeemer = new MidasRedeemer(address(vault), tokenOut18, false);
+        assertEq(uint8(redeemer.pricingMode()), uint8(MidasPricingMode.Live), "Incorrect pricing mode");
+
+        MidasRedeemer initialRateRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Initial);
+        assertEq(uint8(initialRateRedeemer.pricingMode()), uint8(MidasPricingMode.Initial), "Incorrect pricing mode");
         assertEq(initialRateRedeemer.mTokenDataFeed(), address(0), "Feed should be unset for initial-rate pricing");
 
         vm.expectRevert(MidasRedeemer.CallerNotGatewayException.selector);
@@ -212,7 +216,7 @@ contract MidasRedeemerUnitTest is Test {
 
     /// @notice U:[MID-R-6]: `pendingTokenOutAmount` converts to output token decimals (6-decimal output)
     function test_U_MID_R_06_pendingTokenOutAmount_works_6_decimals() public {
-        MidasRedeemer redeemer6 = new MidasRedeemer(address(vault), tokenOut6, true);
+        MidasRedeemer redeemer6 = new MidasRedeemer(address(vault), tokenOut6, MidasPricingMode.Live);
         redeemer6.setAccount(account);
         redeemer6.requestRedeem(100e18);
 
@@ -236,7 +240,7 @@ contract MidasRedeemerUnitTest is Test {
 
     /// @notice U:[MID-R-7A]: `pendingTokenOutAmount` uses the initial request rate when feed is unset
     function test_U_MID_R_07A_pendingTokenOutAmount_uses_initial_rate_when_feed_unset() public {
-        MidasRedeemer initialRateRedeemer = new MidasRedeemer(address(vault), tokenOut18, false);
+        MidasRedeemer initialRateRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Initial);
         initialRateRedeemer.setAccount(account);
         initialRateRedeemer.requestRedeem(100e18);
 
@@ -245,6 +249,22 @@ contract MidasRedeemerUnitTest is Test {
 
         // 100e18 * 1.5e18 / 1e18 = 150e18
         assertEq(initialRateRedeemer.pendingTokenOutAmount(), 150e18, "Should use initial request rate");
+    }
+
+    /// @notice U:[MID-R-7B]: `Average` mode prices pending requests by the live feed rate, same as `Live`
+    function test_U_MID_R_07B_pendingTokenOutAmount_uses_live_rate_in_average_mode() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeem(100e18);
+
+        assertEq(uint8(averageRedeemer.pricingMode()), uint8(MidasPricingMode.Average), "Incorrect pricing mode");
+        assertEq(averageRedeemer.mTokenDataFeed(), address(dataFeed), "Feed should be set");
+
+        vault.setRates(1, 1.5e18, 1e18);
+        dataFeed.setRate(2e18);
+
+        // 100e18 * 2e18 / 1e18 = 200e18 (initial rate of 1.5e18 is ignored)
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 200e18, "Should use live rate");
     }
 
     /// @notice U:[MID-R-8]: `claimableTokenOutAmount` returns the redeemer's token balance
@@ -298,7 +318,7 @@ contract MidasRedeemerUnitTest is Test {
         MidasRedemptionVaultMock vaultWithRevertingMToken =
             new MidasRedemptionVaultMock(address(revertingMToken), address(dataFeed));
         MidasRedeemer redeemerWithRevertingMToken =
-            new MidasRedeemer(address(vaultWithRevertingMToken), tokenOut18, true);
+            new MidasRedeemer(address(vaultWithRevertingMToken), tokenOut18, MidasPricingMode.Live);
         redeemerWithRevertingMToken.setAccount(account);
 
         uint256 quoteAmount = 40e18;
@@ -324,7 +344,8 @@ contract MidasRedeemerUnitTest is Test {
         NoReturnERC20Mock noReturnMToken = new NoReturnERC20Mock();
         MidasRedemptionVaultMock vaultWithNoReturnMToken =
             new MidasRedemptionVaultMock(address(noReturnMToken), address(dataFeed));
-        MidasRedeemer redeemerWithNoReturnMToken = new MidasRedeemer(address(vaultWithNoReturnMToken), tokenOut18, true);
+        MidasRedeemer redeemerWithNoReturnMToken =
+            new MidasRedeemer(address(vaultWithNoReturnMToken), tokenOut18, MidasPricingMode.Live);
         redeemerWithNoReturnMToken.setAccount(account);
 
         uint256 strandedMToken = 7e18;

@@ -9,6 +9,7 @@ import {IPhantomTokenAdapter} from "../../common/interfaces/IPhantomTokenAdapter
 /// @title Midas Deposit Gateway adapter interface
 /// @notice Delayed-deposit adapter for the Midas deposit gateway
 interface IMidasDepositGatewayAdapter is IAdapter, IPhantomTokenAdapter {
+    /// @notice Thrown when a delayed-flow function is called on an adapter whose gateway has no phantom token
     error PhantomTokenNotSetException();
 
     /// @notice Address of mToken

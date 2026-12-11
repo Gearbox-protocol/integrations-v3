@@ -72,7 +72,10 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         return true;
     }
 
-    /// @inheritdoc IMidasDepositGatewayAdapter
+    /// @notice Requests a deposit of payment token for mToken with extra logging data
+    /// @param amountTokenIn Amount of payment token to deposit
+    /// @param extraData Additional deposit data to log
+    /// @dev Returns `true` to allow safe pricing for the deposit phantom token
     function depositRequest(uint256 amountTokenIn, bytes calldata extraData)
         external
         override
@@ -84,7 +87,10 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         return true;
     }
 
-    /// @inheritdoc IMidasDepositGatewayAdapter
+    /// @notice Requests a deposit of the entire payment-token balance, except the specified amount
+    /// @param leftoverAmount Amount of payment token to keep in the account
+    /// @dev Does nothing and returns `false` if the balance does not exceed `leftoverAmount`,
+    ///      otherwise returns `true` to allow safe pricing for the deposit phantom token
     function depositRequestDiff(uint256 leftoverAmount)
         external
         override
@@ -103,7 +109,11 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         return false;
     }
 
-    /// @inheritdoc IMidasDepositGatewayAdapter
+    /// @notice Requests a deposit of the entire payment-token balance, except the specified amount
+    /// @param leftoverAmount Amount of payment token to keep in the account
+    /// @param extraData Additional deposit data to log
+    /// @dev Does nothing and returns `false` if the balance does not exceed `leftoverAmount`,
+    ///      otherwise returns `true` to allow safe pricing for the deposit phantom token
     function depositRequestDiff(uint256 leftoverAmount, bytes calldata extraData)
         external
         override
@@ -122,12 +132,21 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         return false;
     }
 
+    /// @dev Approves payment token to the gateway and requests a deposit
+    /// @param amountTokenIn Amount of payment token to deposit
+    /// @param extraData Additional deposit data to log
     function _depositRequest(uint256 amountTokenIn, bytes memory extraData) internal {
         _executeSwapSafeApprove(
             tokenIn, abi.encodeCall(IMidasDepositGateway.requestDeposit, (amountTokenIn, extraData))
         );
     }
 
+    /// @notice Requests a deposit with part of the deposit immediately fulfilled
+    /// @param amountTokenIn Amount of payment token to deposit
+    /// @param instantShare Fraction (in bp) of the amount to deposit instantly
+    /// @param minReceiveAmountInstantShare Minimum amount of mToken to receive for the instant share
+    /// @dev Returns `true` to allow safe pricing for the deposit phantom token.
+    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
     function depositRequestHybrid(uint256 amountTokenIn, uint256 instantShare, uint256 minReceiveAmountInstantShare)
         external
         override
@@ -139,6 +158,13 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         return true;
     }
 
+    /// @notice Requests a deposit with part of the deposit immediately fulfilled
+    /// @param amountTokenIn Amount of payment token to deposit
+    /// @param instantShare Fraction (in bp) of the amount to deposit instantly
+    /// @param minReceiveAmountInstantShare Minimum amount of mToken to receive for the instant share
+    /// @param extraData Additional deposit data to log
+    /// @dev Returns `true` to allow safe pricing for the deposit phantom token.
+    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
     function depositRequestHybrid(
         uint256 amountTokenIn,
         uint256 instantShare,
@@ -149,6 +175,14 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         return true;
     }
 
+    /// @notice Requests a deposit of the entire payment-token balance except leftover, with a hybrid instant share
+    /// @param leftoverAmount Amount of payment token to keep in the account
+    /// @param instantShare Fraction (in bp) of the amount to deposit instantly
+    /// @param minInstantRateRAY Minimum exchange rate from payment token to mToken for the instant share (RAY)
+    /// @dev Does nothing and returns `false` if the balance does not exceed `leftoverAmount`,
+    ///      otherwise returns `true` to allow safe pricing for the deposit phantom token.
+    ///      The minimum amount of mToken for the instant share is derived from `minInstantRateRAY`.
+    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
     function depositRequestHybridDiff(uint256 leftoverAmount, uint256 instantShare, uint256 minInstantRateRAY)
         external
         override
@@ -172,6 +206,15 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         return false;
     }
 
+    /// @notice Requests a deposit of the entire payment-token balance except leftover, with a hybrid instant share
+    /// @param leftoverAmount Amount of payment token to keep in the account
+    /// @param instantShare Fraction (in bp) of the amount to deposit instantly
+    /// @param minInstantRateRAY Minimum exchange rate from payment token to mToken for the instant share (RAY)
+    /// @param extraData Additional deposit data to log
+    /// @dev Does nothing and returns `false` if the balance does not exceed `leftoverAmount`,
+    ///      otherwise returns `true` to allow safe pricing for the deposit phantom token.
+    ///      The minimum amount of mToken for the instant share is derived from `minInstantRateRAY`.
+    ///      Reverts in the gateway if it is configured with `MidasPricingMode.Average`.
     function depositRequestHybridDiff(
         uint256 leftoverAmount,
         uint256 instantShare,
@@ -194,6 +237,11 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         return false;
     }
 
+    /// @dev Approves payment token to the gateway and requests a hybrid deposit
+    /// @param amountTokenIn Amount of payment token to deposit
+    /// @param instantShare Fraction (in bp) of the amount to deposit instantly
+    /// @param minReceiveAmountInstantShare Minimum amount of mToken to receive for the instant share
+    /// @param extraData Additional deposit data to log
     function _depositRequestHybrid(
         uint256 amountTokenIn,
         uint256 instantShare,
@@ -216,6 +264,8 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         return false;
     }
 
+    /// @dev Withdraws `amount` of mToken from the gateway to the credit account
+    /// @param amount Amount to withdraw
     function _withdraw(uint256 amount) internal {
         _execute(abi.encodeCall(IMidasDepositGateway.withdraw, (amount)));
     }
@@ -281,6 +331,11 @@ contract MidasDepositGatewayAdapter is AbstractAdapter, IMidasDepositGatewayAdap
         serializedData = abi.encode(creditManager, targetContract, gateway, mToken, tokenIn, phantomToken);
     }
 
+    /// @dev Converts a minimum exchange rate into a minimum mToken amount for the instant share:
+    ///      `amountTokenIn * instantShare / PERCENTAGE_FACTOR * minInstantRateRAY / RAY`
+    /// @param amountTokenIn Total amount of payment token to deposit
+    /// @param instantShare Fraction (in bp) of the amount to deposit instantly
+    /// @param minInstantRateRAY Minimum exchange rate from payment token to mToken for the instant share (RAY)
     function _getMinInstantAmount(uint256 amountTokenIn, uint256 instantShare, uint256 minInstantRateRAY)
         internal
         pure

@@ -21,7 +21,7 @@ import {ICAChecker} from "../common/interfaces/ICAChecker.sol";
 import {IMidasDepositVault} from "./interfaces/external/IMidasDepositVault.sol";
 import {IMidasAccessControl, STANDARD_GREENLISTED_ROLE} from "./interfaces/external/IMidasAccessControl.sol";
 import {IMidasDepositGateway, MAX_PENDING_DEPOSITORS_PER_ACCOUNT} from "./interfaces/IMidasDepositGateway.sol";
-import {MidasMode} from "./interfaces/IMidasRedemptionGateway.sol";
+import {MidasMode, MidasPricingMode} from "./interfaces/IMidasRedemptionGateway.sol";
 import {IMidasTransferMaster} from "./interfaces/IMidasTransferMaster.sol";
 
 bytes32 constant DEPOSIT_GATEWAY_SALT = keccak256("MidasDepositGateway");
@@ -50,6 +50,9 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
 
     /// @notice Access mode of the gateway
     MidasMode public immutable override mode;
+
+    /// @notice Pricing mode of pending deposit requests
+    MidasPricingMode public immutable override pricingMode;
 
     /// @notice Address of the mToken access control contract
     address public immutable override accessControl;
@@ -85,7 +88,8 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     /// @param _allowedMarketConfigurator Address of the market configurator of credit accounts that are allowed to interact with the gateway
     /// @param _expectedDepositDuration Expected duration of a deposit request (for informational purposes)
     /// @param _withDelayedDeposits Whether to deploy a deposit phantom token for delayed deposits
-    /// @param _priceDepositsByCurrentRate Whether to price deposits by current or initial mToken rate
+    /// @param _pricingMode Pricing mode of pending deposit requests (initial rate, live rate, or live rate with
+    ///        hybrid requests disabled)
     /// @param _addressProvider Address of the Gearbox AddressProviderV3
     constructor(
         address _midasDepositVault,
@@ -95,13 +99,14 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
         address _allowedMarketConfigurator,
         uint256 _expectedDepositDuration,
         bool _withDelayedDeposits,
-        bool _priceDepositsByCurrentRate,
+        MidasPricingMode _pricingMode,
         address _addressProvider
     ) CACheckerTrait(_allowedMarketConfigurator) RedemptionLoggingTrait(_addressProvider) {
         midasDepositVault = _midasDepositVault;
         tokenIn = _tokenIn;
         referrerId = _referrerId;
         mode = _mode;
+        pricingMode = _pricingMode;
         mToken = IMidasDepositVault(_midasDepositVault).mToken();
 
         if (_mode == MidasMode.Permissionless) {
@@ -119,9 +124,7 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
         }
 
         masterDepositor = address(
-            new MidasDepositor{salt: DEPOSIT_GATEWAY_SALT}(
-                _midasDepositVault, _tokenIn, _referrerId, _priceDepositsByCurrentRate
-            )
+            new MidasDepositor{salt: DEPOSIT_GATEWAY_SALT}(_midasDepositVault, _tokenIn, _referrerId, _pricingMode)
         );
         transferMaster = address(new MidasLiquidator{salt: DEPOSIT_GATEWAY_SALT}());
         phantomToken = _withDelayedDeposits
@@ -151,12 +154,18 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     /// @param extraData Additional deposit data to log
     /// @dev Every request gets its own depositor clone, since Midas settles requests independently and a depositor
     ///      can only ever hold one of them
+    /// @dev Reverts in `MidasPricingMode.Average`: the delayed part of a hybrid request only covers the difference
+    ///      between the instant part and the target total amount, so it cannot be safely priced
     function requestDepositHybrid(
         uint256 amountTokenIn,
         uint256 instantShare,
         uint256 minReceiveAmountInstantShare,
         bytes calldata extraData
     ) external nonReentrant onlyEligibleAccount {
+        if (pricingMode == MidasPricingMode.Average) {
+            revert HybridRequestsDisabledException();
+        }
+
         address depositor = _makeNewDepositorForAccount(msg.sender);
 
         IERC20(tokenIn).safeTransferFrom(msg.sender, depositor, amountTokenIn);

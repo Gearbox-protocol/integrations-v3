@@ -86,6 +86,10 @@ contract MidasIssuanceVaultAdapter is AbstractAdapter, IMidasIssuanceVaultAdapte
         return false;
     }
 
+    /// @dev Checks that `tokenIn` is allowed, approves it to the vault and performs an instant deposit
+    /// @param tokenIn Payment token to deposit
+    /// @param amountToken Amount of payment token to deposit
+    /// @param minReceiveAmount Minimum amount of mToken to receive
     function _depositInstant(address tokenIn, uint256 amountToken, uint256 minReceiveAmount) internal {
         if (!_supportedInputTokens.contains(tokenIn)) revert TokenNotAllowedException();
 

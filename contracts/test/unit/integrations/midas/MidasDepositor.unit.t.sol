@@ -9,6 +9,7 @@ import {ERC20Mock} from "@gearbox-protocol/core-v3/contracts/test/mocks/token/ER
 
 import {MidasDepositor} from "../../../../integrations/midas/MidasDepositor.sol";
 import {DepositStatus} from "../../../../integrations/midas/interfaces/external/IMidasDepositVault.sol";
+import {MidasPricingMode} from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
 
 contract MidasDataFeedMock {
     uint256 internal _rate;
@@ -159,7 +160,7 @@ contract MidasDepositorUnitTest is Test {
         dataFeed = new MidasDataFeedMock(1e18);
         vault = new MidasDepositVaultMock(mToken, address(dataFeed));
 
-        depositor = new MidasDepositor(address(vault), tokenIn, REFERRER_ID, true);
+        depositor = new MidasDepositor(address(vault), tokenIn, REFERRER_ID, MidasPricingMode.Live);
         depositor.setAccount(account);
     }
 
@@ -174,7 +175,11 @@ contract MidasDepositorUnitTest is Test {
         assertEq(depositor.account(), account, "Incorrect account");
         assertFalse(depositor.alreadyRequested(), "Should not have requested yet");
 
-        MidasDepositor initialRateDepositor = new MidasDepositor(address(vault), tokenIn, REFERRER_ID, false);
+        assertEq(uint8(depositor.pricingMode()), uint8(MidasPricingMode.Live), "Incorrect pricing mode");
+
+        MidasDepositor initialRateDepositor =
+            new MidasDepositor(address(vault), tokenIn, REFERRER_ID, MidasPricingMode.Initial);
+        assertEq(uint8(initialRateDepositor.pricingMode()), uint8(MidasPricingMode.Initial), "Incorrect pricing mode");
         assertEq(initialRateDepositor.mTokenDataFeed(), address(0), "Feed should be unset for initial-rate pricing");
 
         vm.expectRevert(MidasDepositor.CallerNotGatewayException.selector);
@@ -244,7 +249,8 @@ contract MidasDepositorUnitTest is Test {
 
     /// @notice U:[MID-D-7]: `pendingTokenOutAmount` uses the initial request rate when feed is unset
     function test_U_MID_D_07_pendingTokenOutAmount_uses_initial_rate_when_feed_unset() public {
-        MidasDepositor initialRateDepositor = new MidasDepositor(address(vault), tokenIn, REFERRER_ID, false);
+        MidasDepositor initialRateDepositor =
+            new MidasDepositor(address(vault), tokenIn, REFERRER_ID, MidasPricingMode.Initial);
         initialRateDepositor.setAccount(account);
         deal(tokenIn, address(initialRateDepositor), 100e18);
         initialRateDepositor.requestDeposit(100e18);
@@ -254,6 +260,24 @@ contract MidasDepositorUnitTest is Test {
 
         // 150e18 * 1e18 / 1.5e18 = 100e18
         assertEq(initialRateDepositor.pendingTokenOutAmount(), 100e18, "Should use initial request rate");
+    }
+
+    /// @notice U:[MID-D-7A]: `Average` mode prices pending requests by the live feed rate, same as `Live`
+    function test_U_MID_D_07A_pendingTokenOutAmount_uses_live_rate_in_average_mode() public {
+        MidasDepositor averageDepositor =
+            new MidasDepositor(address(vault), tokenIn, REFERRER_ID, MidasPricingMode.Average);
+        averageDepositor.setAccount(account);
+        deal(tokenIn, address(averageDepositor), 100e18);
+        averageDepositor.requestDeposit(100e18);
+
+        assertEq(uint8(averageDepositor.pricingMode()), uint8(MidasPricingMode.Average), "Incorrect pricing mode");
+        assertEq(averageDepositor.mTokenDataFeed(), address(dataFeed), "Feed should be set");
+
+        vault.setRates(1, 100e18, 1e18);
+        dataFeed.setRate(2e18);
+
+        // 100e18 * 1e18 / 2e18 = 50e18
+        assertEq(averageDepositor.pendingTokenOutAmount(), 50e18, "Should use live rate");
     }
 
     /// @notice U:[MID-D-8]: `claimableTokenOutAmount` returns the depositor's mToken balance

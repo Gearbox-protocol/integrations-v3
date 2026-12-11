@@ -76,13 +76,18 @@ contract MidasLiquidator is ReentrancyGuardTrait, LiquidationChecksTrait, IMidas
         transferableRedeemerOwner = address(0);
     }
 
+    /// @notice Whether the given redeemer owner is currently allowed to transfer redeemers/depositors
+    /// @param redeemerOwner Account to check
     function isTransferAllowed(address redeemerOwner) external view override returns (bool) {
         return redeemerOwner == transferableRedeemerOwner;
     }
 
-    /// @dev Forwards collateral from the liquidator to the credit manager, via this contract
-    /// @dev Since CreditManagerV3 only transfers tokens from the `multicall()` caller, we need to transfer
+    /// @dev Forwards collateral from the liquidator to the credit manager, via this contract.
+    ///      Since CreditManagerV3 only transfers tokens from the `multicall()` caller, we need to transfer
     ///      tokens from the liquidator to this contract.
+    /// @param creditManager Credit manager of the liquidated account
+    /// @param creditFacade Credit facade of the liquidated account
+    /// @param calls Liquidator-supplied multicall, scanned for `addCollateral` calls
     function _forwardCollateral(address creditManager, address creditFacade, MultiCall[] calldata calls) internal {
         for (uint256 i; i < calls.length; i++) {
             if (

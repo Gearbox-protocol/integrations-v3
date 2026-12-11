@@ -11,7 +11,7 @@ import {MidasDepositGateway} from "../../../../integrations/midas/MidasDepositGa
 import {MidasDepositor} from "../../../../integrations/midas/MidasDepositor.sol";
 import {MidasDepositVaultPhantomToken} from "../../../../integrations/midas/MidasDepositVaultPhantomToken.sol";
 import {IMidasDepositGateway} from "../../../../integrations/midas/interfaces/IMidasDepositGateway.sol";
-import {MidasMode} from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
+import {MidasMode, MidasPricingMode} from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
 import {RedemptionLogger} from "../../../../integrations/common/RedemptionLogger.sol";
 import {
     IRedemptionLogger,
@@ -232,7 +232,7 @@ contract MidasDepositGatewayUnitTest is Test {
             marketConfigurator,
             DEPOSIT_DURATION,
             true,
-            true,
+            MidasPricingMode.Live,
             address(addressProvider)
         );
         transferMaster = gateway.transferMaster();
@@ -256,6 +256,39 @@ contract MidasDepositGatewayUnitTest is Test {
         );
         assertEq(gateway.expectedDepositDuration(), DEPOSIT_DURATION, "Incorrect duration");
         assertEq(gateway.redemptionLogger(), address(redemptionLogger), "Incorrect redemption logger");
+    }
+
+    function _deployGatewayWithPricingMode(MidasPricingMode pricingMode_) internal returns (MidasDepositGateway g) {
+        g = new MidasDepositGateway(
+            address(depositVault),
+            tokenIn,
+            REFERRER_ID,
+            MidasMode.Permissionless,
+            marketConfigurator,
+            DEPOSIT_DURATION,
+            true,
+            pricingMode_,
+            address(addressProvider)
+        );
+        redemptionLogger.setGatewayAllowed(address(g), true);
+    }
+
+    /// @notice U:[MID-DG-1A]: Pricing mode is stored on the gateway and passed to the master depositor
+    function test_U_MID_DG_01A_pricing_mode_is_propagated() public {
+        MidasPricingMode[3] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live, MidasPricingMode.Average];
+
+        for (uint256 i; i < modes.length; ++i) {
+            MidasDepositGateway g = _deployGatewayWithPricingMode(modes[i]);
+            MidasDepositor master = MidasDepositor(g.masterDepositor());
+
+            assertEq(uint8(g.pricingMode()), uint8(modes[i]), "Incorrect gateway pricing mode");
+            assertEq(uint8(master.pricingMode()), uint8(modes[i]), "Incorrect depositor pricing mode");
+            assertEq(
+                master.mTokenDataFeed(),
+                modes[i] == MidasPricingMode.Initial ? address(0) : depositVault.mTokenDataFeed(),
+                "Data feed should be set only for live-rate modes"
+            );
+        }
     }
 
     /// @notice U:[MID-DG-2]: `requestDeposit` creates a depositor and submits the request
@@ -284,6 +317,37 @@ contract MidasDepositGatewayUnitTest is Test {
 
         assertEq(IERC20(mToken).balanceOf(creditAccount), 25e18, "CA should receive instant mToken");
         assertEq(gateway.pendingDepositors(creditAccount).length, 1, "Should keep delayed depositor");
+    }
+
+    /// @notice U:[MID-DG-3A]: Hybrid deposits are rejected in `Average` pricing mode
+    function test_U_MID_DG_03A_requestDepositHybrid_reverts_in_average_mode() public {
+        MidasDepositGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+
+        deal(tokenIn, creditAccount, 100e18);
+        deal(mToken, address(depositVault), 100e18);
+        CreditAccountMock(creditAccount).approveToken(tokenIn, address(g), type(uint256).max);
+
+        vm.prank(creditAccount);
+        vm.expectRevert(IMidasDepositGateway.HybridRequestsDisabledException.selector);
+        g.requestDepositHybrid(100e18, 2_500, 20e18, "");
+
+        assertEq(g.pendingDepositors(creditAccount).length, 0, "No depositor should be created");
+        assertEq(IERC20(tokenIn).balanceOf(creditAccount), 100e18, "Payment token should not be spent");
+    }
+
+    /// @notice U:[MID-DG-3B]: Hybrid deposits work in `Initial` pricing mode
+    function test_U_MID_DG_03B_requestDepositHybrid_works_in_initial_mode() public {
+        MidasDepositGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Initial);
+
+        deal(tokenIn, creditAccount, 100e18);
+        deal(mToken, address(depositVault), 100e18);
+        CreditAccountMock(creditAccount).approveToken(tokenIn, address(g), type(uint256).max);
+
+        vm.prank(creditAccount);
+        g.requestDepositHybrid(100e18, 2_500, 20e18, "");
+
+        assertEq(IERC20(mToken).balanceOf(creditAccount), 25e18, "CA should receive instant mToken");
+        assertEq(g.pendingDepositors(creditAccount).length, 1, "Should keep delayed depositor");
     }
 
     /// @notice U:[MID-DG-4]: `withdraw` drains claimable mToken from depositors

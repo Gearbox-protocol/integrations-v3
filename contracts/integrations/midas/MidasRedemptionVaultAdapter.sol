@@ -77,6 +77,10 @@ contract MidasRedemptionVaultAdapter is AbstractAdapter, IMidasRedemptionVaultAd
         return false;
     }
 
+    /// @dev Checks that `tokenOut` is allowed, approves mToken to the vault and performs an instant redemption
+    /// @param tokenOut Token to receive
+    /// @param amountMTokenIn Amount of mToken to redeem
+    /// @param minReceiveAmount Minimum amount of `tokenOut` to receive
     function _redeemInstant(address tokenOut, uint256 amountMTokenIn, uint256 minReceiveAmount) internal {
         if (!_supportedOutputTokens.contains(tokenOut)) revert TokenNotAllowedException();
 

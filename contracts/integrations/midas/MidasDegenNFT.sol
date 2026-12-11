@@ -27,6 +27,8 @@ contract MidasDegenNFT is IDegenNFT {
     /// @notice Greenlisted role checked by `burn`
     bytes32 public immutable greenlistedRole;
 
+    /// @notice Constructor
+    /// @param gateway_ Midas redemption gateway to read access control parameters from
     constructor(address gateway_) {
         gateway = gateway_;
         accessControl = IMidasRedemptionGateway(gateway_).accessControl();

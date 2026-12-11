@@ -70,7 +70,7 @@ Purpose:
 
 Key behavior:
 
-- Constructor sets immutable references: redemption vault, mToken, quote token, mToken data feed; `gateway` is immutable `msg.sender` at deployment.
+- Constructor sets immutable references: redemption vault, mToken, quote token, `pricingMode` (`MidasPricingMode`), and mToken data feed (read from the vault, or `address(0)` in `Initial` mode); `gateway` is immutable `msg.sender` at deployment.
 - All mutating functions except `clearCancelledRequest` are `gatewayOnly`.
 - `setAccount(account)`: gateway sets the owning CA.
 - `requestRedeem(amountMTokenIn)`:
@@ -79,7 +79,7 @@ Key behavior:
   - sets `alreadyRedeemed = true` (one-time only).
 - `withdraw(amount)`: transfers `quoteToken` from redeemer to `account`.
 - Valuation functions:
-  - `pendingTokenOutAmount()`: computes expected output from pending request using **current** mToken data feed rate and **request-snapshot** `tokenOutRate`; returns 0 if request is processed (`status == 1`) or manually cleared.
+  - `pendingTokenOutAmount()`: computes expected output from the pending request using the mToken rate selected by `pricingMode` (see "Pricing modes" below) and the **request-snapshot** `tokenOutRate`; returns 0 if request is processed (`status == 1`) or manually cleared.
   - `claimableTokenOutAmount()`: returns on-chain `quoteToken` balance on the redeemer.
 - `clearCancelledRequest(amount)`:
   - callable by anyone when vault request `status == 2` (cancelled) and not yet manually cleared,
@@ -94,7 +94,7 @@ Redemption request status (from Midas vault `redeemRequests`):
 
 Security and pricing rationale:
 
-- Pending valuation uses the **current** mToken data feed rate, so collateral tracks live mToken pricing rather than a frozen snapshot.
+- In `Live` and `Average` modes, pending valuation uses the **current** mToken data feed rate, so collateral tracks live mToken pricing rather than a frozen snapshot; in `Initial` mode it uses the mToken rate stored on the request.
 - `tokenOutRate` is fixed at request time from the vault request record.
 - Claimable amount is always the actual on-chain balance, so already-received settlement is never understated.
 - Request-level separation prevents cross-request state contamination and enables selective transfer/liquidation.
@@ -143,8 +143,20 @@ Key behavior:
   - if `checkBorrowerGreenlist`, `newAccount` must be greenlisted,
   - moves redeemer between accounts in both redeemer sets and updates redeemer `account`.
 - `pendingAndClaimableTokenOutAmounts(account)`: sums pending and claimable across pending redeemers.
+- `requestRedeemHybrid(amountMTokenIn, instantShare, minReceiveAmountInstantShare, extraData)`:
+  - same as `requestRedeem`, but `instantShare` of the amount is redeemed instantly to the caller and the rest is requested through a new redeemer,
+  - reverts with `HybridRequestsDisabledException` when `pricingMode == Average`.
 - Hard limit of `MAX_PENDING_REDEEMERS_PER_ACCOUNT` (10) pending redeemers per account.
 - Constructor deploys `MidasRedeemer` (master clone implementation), `MidasLiquidator` (set as `transferMaster`), and optionally `MidasRedemptionVaultPhantomToken` when `withDelayedWithdrawals` is true.
+
+Pricing modes (`MidasPricingMode`, immutable on the gateway and passed to the redeemer / depositor clones):
+
+- `Initial`: pending requests are valued at the mToken rate stored on the request when it was created. No data feed is read.
+- `Live`: pending requests are valued at the current mToken rate from the vault's mToken data feed.
+- `Average`: valued exactly like `Live`, but hybrid requests (`requestRedeemHybrid` / `requestDepositHybrid`) are disabled and revert with `HybridRequestsDisabledException`.
+  - Reasoning: in a hybrid request, the delayed part only covers the difference between the instant part and the target total, so it cannot be priced safely under a rate-averaging scheme. Hybrid requests are therefore blocked, and for fully-delayed requests `Average` is equivalent to `Live`.
+- The same modes apply to `MidasDepositGateway` / `MidasDepositor` (the value of a pending deposit is converted to mToken instead of quote token).
+- The check is enforced only at the gateway; adapters simply bubble up the revert.
 
 Access and transfer restrictions:
 

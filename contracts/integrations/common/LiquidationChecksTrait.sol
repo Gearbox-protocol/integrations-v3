@@ -24,6 +24,7 @@ import {PERCENTAGE_FACTOR} from "@gearbox-protocol/core-v3/contracts/libraries/C
 /// @notice Re-applies CreditFacade pause and loss-policy gates against the real liquidator when a helper contract is
 ///         the Credit Facade caller
 abstract contract LiquidationChecksTrait {
+    /// @notice Thrown when the facade is paused and the real liquidator is not an emergency liquidator
     error CallerNotEmergencyLiquidatorException();
 
     /// @dev Cuts out price updates from the MultiCall to avoid re-applying them during the multicall

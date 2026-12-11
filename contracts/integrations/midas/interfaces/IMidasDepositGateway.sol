@@ -6,7 +6,7 @@ pragma solidity ^0.8.23;
 import {IVersion} from "@gearbox-protocol/core-v3/contracts/interfaces/base/IVersion.sol";
 import {ICAChecker} from "../../common/interfaces/ICAChecker.sol";
 import {IRedemptionLogging} from "../../common/interfaces/IRedemptionLogging.sol";
-import {MidasMode} from "./IMidasRedemptionGateway.sol";
+import {MidasMode, MidasPricingMode} from "./IMidasRedemptionGateway.sol";
 
 /// @dev Bounds the loops that iterate an account's pending depositors, `withdraw` above all
 uint256 constant MAX_PENDING_DEPOSITORS_PER_ACCOUNT = 10;
@@ -28,6 +28,8 @@ interface IMidasDepositGateway is IVersion, ICAChecker, IRedemptionLogging {
     error InsufficientBalanceException();
     /// @dev Thrown when attempting to request a greenlist in a non-permissioned mode
     error GreenlistRequestedInNonPermissionedModeException();
+    /// @dev Thrown when attempting to make a hybrid request in a pricing mode that does not support them
+    error HybridRequestsDisabledException();
 
     /// @notice Address of the mToken
     function mToken() external view returns (address);
@@ -46,6 +48,9 @@ interface IMidasDepositGateway is IVersion, ICAChecker, IRedemptionLogging {
 
     /// @notice Access mode of the gateway
     function mode() external view returns (MidasMode);
+
+    /// @notice Pricing mode of pending deposit requests
+    function pricingMode() external view returns (MidasPricingMode);
 
     /// @notice Identifier of the vault's greenlisted role in Midas access control
     function greenlistedRole() external view returns (bytes32);
@@ -66,6 +71,7 @@ interface IMidasDepositGateway is IVersion, ICAChecker, IRedemptionLogging {
     /// @param instantShare Fraction (in bp) of the amount to deposit instantly
     /// @param minReceiveAmountInstantShare Minimum amount of mToken to receive for the instant share
     /// @param extraData Additional deposit data to log
+    /// @dev Reverts with `HybridRequestsDisabledException` in `MidasPricingMode.Average`
     function requestDepositHybrid(
         uint256 amountTokenIn,
         uint256 instantShare,

@@ -13,7 +13,8 @@ import {MidasDegenNFT} from "../../../../integrations/midas/MidasDegenNFT.sol";
 import {MidasRedemptionVaultPhantomToken} from "../../../../integrations/midas/MidasRedemptionVaultPhantomToken.sol";
 import {
     IMidasRedemptionGateway,
-    MidasMode
+    MidasMode,
+    MidasPricingMode
 } from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
 import {ICAChecker} from "../../../../integrations/common/interfaces/ICAChecker.sol";
 import {STANDARD_GREENLISTED_ROLE} from "../../../../integrations/midas/interfaces/external/IMidasAccessControl.sol";
@@ -98,6 +99,33 @@ contract MidasRedemptionVaultMock {
             tokenOutRate: 1e18
         });
         return currentRequestId;
+    }
+
+    function redeemRequest(
+        address tokenOut,
+        uint256 amountMTokenIn,
+        address recipientRequest,
+        uint256 instantShare,
+        uint256,
+        address recipientInstant
+    ) external returns (uint256, uint256) {
+        IERC20(mToken).transferFrom(msg.sender, address(this), amountMTokenIn);
+
+        uint256 instantAmount = (amountMTokenIn * instantShare) / 10_000;
+        if (instantAmount > 0) {
+            IERC20(tokenOut).transfer(recipientInstant, instantAmount);
+        }
+
+        currentRequestId++;
+        _requests[currentRequestId] = Request({
+            sender: recipientRequest,
+            tokenOut: tokenOut,
+            status: 0,
+            amountMTokenIn: amountMTokenIn - instantAmount,
+            mTokenRate: 1e18,
+            tokenOutRate: 1e18
+        });
+        return (currentRequestId, instantAmount);
     }
 
     function setStatus(uint256 requestId, uint8 status) external {
@@ -247,7 +275,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true, // withDelayedWithdrawals
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
             address(addressProvider)
         );
         redemptionLogger.setGatewayAllowed(address(gateway), true);
@@ -323,7 +351,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             address(marketConfigurator),
             REDEMPTION_DURATION,
             false, // withDelayedWithdrawals
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
             address(addressProvider)
         );
 
@@ -364,6 +392,74 @@ contract MidasRedemptionGatewayUnitTest is Test {
         assertEq(customRoleDegenNFT.greenlistedRole(), customRole, "Incorrect custom greenlisted role");
     }
 
+    function _deployGatewayWithPricingMode(MidasPricingMode pricingMode_) internal returns (MidasRedemptionGateway g) {
+        g = new MidasRedemptionGateway(
+            address(redemptionVault),
+            quoteToken,
+            MidasMode.Permissionless,
+            address(marketConfigurator),
+            REDEMPTION_DURATION,
+            true, // withDelayedWithdrawals
+            pricingMode_,
+            address(addressProvider)
+        );
+        redemptionLogger.setGatewayAllowed(address(g), true);
+    }
+
+    /// @notice U:[MID-G-1D]: Pricing mode is stored on the gateway and passed to the master redeemer
+    function test_U_MID_G_01D_pricing_mode_is_propagated() public {
+        MidasPricingMode[3] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live, MidasPricingMode.Average];
+
+        for (uint256 i; i < modes.length; ++i) {
+            MidasRedemptionGateway g = _deployGatewayWithPricingMode(modes[i]);
+            MidasRedeemer master = MidasRedeemer(g.masterRedeemer());
+
+            assertEq(uint8(g.pricingMode()), uint8(modes[i]), "Incorrect gateway pricing mode");
+            assertEq(uint8(master.pricingMode()), uint8(modes[i]), "Incorrect redeemer pricing mode");
+            assertEq(
+                master.mTokenDataFeed(),
+                modes[i] == MidasPricingMode.Initial ? address(0) : redemptionVault.mTokenDataFeed(),
+                "Data feed should be set only for live-rate modes"
+            );
+        }
+    }
+
+    /// @notice U:[MID-G-8A]: Hybrid requests are rejected in `Average` pricing mode
+    function test_U_MID_G_08A_requestRedeemHybrid_reverts_in_average_mode() public {
+        MidasRedemptionGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+
+        deal(mToken, address(account), 100e18);
+        account.approveToken(mToken, address(g), 100e18);
+
+        vm.prank(address(account));
+        vm.expectRevert(IMidasRedemptionGateway.HybridRequestsDisabledException.selector);
+        g.requestRedeemHybrid(100e18, 2_500, 20e18, "");
+
+        assertEq(g.pendingRedeemers(address(account)).length, 0, "No redeemer should be created");
+        assertEq(IERC20(mToken).balanceOf(address(account)), 100e18, "mToken should not be spent");
+    }
+
+    /// @notice U:[MID-G-8B]: Hybrid requests work in `Initial` and `Live` pricing modes
+    function test_U_MID_G_08B_requestRedeemHybrid_works_in_initial_and_live_modes() public {
+        MidasPricingMode[2] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live];
+
+        for (uint256 i; i < modes.length; ++i) {
+            MidasRedemptionGateway g = _deployGatewayWithPricingMode(modes[i]);
+            address caller = address(new CreditAccountMock(address(creditManager)));
+            creditManager.setBorrower(caller, borrower);
+
+            deal(mToken, caller, 100e18);
+            deal(quoteToken, address(redemptionVault), 100e18);
+            CreditAccountMock(caller).approveToken(mToken, address(g), 100e18);
+
+            vm.prank(caller);
+            g.requestRedeemHybrid(100e18, 2_500, 20e18, "");
+
+            assertEq(IERC20(quoteToken).balanceOf(caller), 25e18, "CA should receive instant share");
+            assertEq(g.pendingRedeemers(caller).length, 1, "Should keep delayed redeemer");
+        }
+    }
+
     /// @notice U:[MID-G-2A]: Constructor reads access control from the redemption vault
     function test_U_MID_G_02A_constructor_reads_access_control() public {
         address accessControl = makeAddr("ACCESS_CONTROL");
@@ -376,7 +472,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
             address(addressProvider)
         );
 
@@ -398,7 +494,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             address(0),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
             address(addressProvider)
         );
     }
@@ -413,7 +509,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
             address(addressProvider)
         );
     }
@@ -711,7 +807,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
             address(loggerAddressProvider)
         );
         logger.setGatewayAllowed(address(gatewayWithLogger), true);
@@ -746,7 +842,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
             address(addressProvider)
         );
 
@@ -766,7 +862,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
             address(addressProvider)
         );
 
@@ -957,7 +1053,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
             address(addressProvider)
         );
         redemptionLogger.setGatewayAllowed(address(controlledGateway), true);

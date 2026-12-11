@@ -23,6 +23,7 @@ import {IMidasAccessControl, STANDARD_GREENLISTED_ROLE} from "./interfaces/exter
 import {
     IMidasRedemptionGateway,
     MidasMode,
+    MidasPricingMode,
     MAX_PENDING_REDEEMERS_PER_ACCOUNT
 } from "./interfaces/IMidasRedemptionGateway.sol";
 import {IMidasTransferMaster} from "./interfaces/IMidasTransferMaster.sol";
@@ -59,6 +60,9 @@ contract MidasRedemptionGateway is
     /// @notice Access mode of the gateway
     MidasMode public immutable override mode;
 
+    /// @notice Pricing mode of pending redemption requests
+    MidasPricingMode public immutable override pricingMode;
+
     /// @notice Address of the mToken access control contract
     address public immutable override accessControl;
 
@@ -89,7 +93,8 @@ contract MidasRedemptionGateway is
     /// @param _allowedMarketConfigurator Address of the market configurator of credit accounts that are allowed to interact with the gateway
     /// @param _expectedRedemptionDuration Expected duration of a redemption request (for informational purposes)
     /// @param _withDelayedWithdrawals Whether to deploy a redemption phantom token for delayed withdrawals
-    /// @param _priceWithdrawalsByCurrentRate Whether to price withdrawals by current or initial mToken rate
+    /// @param _pricingMode Pricing mode of pending redemption requests (initial rate, live rate, or live rate with
+    ///        hybrid requests disabled)
     /// @param _addressProvider Address of the Gearbox AddressProviderV3
     constructor(
         address _midasRedemptionVault,
@@ -98,12 +103,13 @@ contract MidasRedemptionGateway is
         address _allowedMarketConfigurator,
         uint256 _expectedRedemptionDuration,
         bool _withDelayedWithdrawals,
-        bool _priceWithdrawalsByCurrentRate,
+        MidasPricingMode _pricingMode,
         address _addressProvider
     ) CACheckerTrait(_allowedMarketConfigurator) RedemptionLoggingTrait(_addressProvider) {
         midasRedemptionVault = _midasRedemptionVault;
         quoteToken = _quoteToken;
         mode = _mode;
+        pricingMode = _pricingMode;
         mToken = IMidasRedemptionVault(_midasRedemptionVault).mToken();
 
         if (_mode == MidasMode.Permissionless) {
@@ -120,8 +126,7 @@ contract MidasRedemptionGateway is
             }
         }
 
-        masterRedeemer =
-            address(new MidasRedeemer{salt: SALT}(_midasRedemptionVault, _quoteToken, _priceWithdrawalsByCurrentRate));
+        masterRedeemer = address(new MidasRedeemer{salt: SALT}(_midasRedemptionVault, _quoteToken, _pricingMode));
         transferMaster = address(new MidasLiquidator{salt: SALT}());
         phantomToken = _withDelayedWithdrawals
             ? address(new MidasRedemptionVaultPhantomToken{salt: SALT}(address(this), mToken, _quoteToken))
@@ -146,16 +151,22 @@ contract MidasRedemptionGateway is
     /// @notice Requests a redemption of mToken for quote token with part of redemption immediately fulfilled
     /// @param amountMTokenIn Amount of mToken to redeem
     /// @param instantShare Fraction (in bp) of the amount to redeem instantly
-    /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share
+    /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share (in 18 decimal format)
     /// @param extraData Additional redemption data to log
     /// @dev Every request gets its own redeemer clone, since Midas settles requests independently and a redeemer
     ///      can only ever hold one of them
+    /// @dev Reverts in `MidasPricingMode.Average`: the delayed part of a hybrid request only covers the difference
+    ///      between the instant part and the target total amount, so it cannot be safely priced
     function requestRedeemHybrid(
         uint256 amountMTokenIn,
         uint256 instantShare,
         uint256 minReceiveAmountInstantShare,
         bytes calldata extraData
     ) external nonReentrant onlyEligibleAccount {
+        if (pricingMode == MidasPricingMode.Average) {
+            revert HybridRequestsDisabledException();
+        }
+
         address redeemer = _makeNewRedeemerForAccount(msg.sender);
 
         IERC20(mToken).safeTransferFrom(msg.sender, redeemer, amountMTokenIn);
