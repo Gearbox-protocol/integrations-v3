@@ -147,7 +147,7 @@ Key behavior:
   - same as `requestRedeem`, but `instantShare` of the amount is redeemed instantly to the caller and the rest is requested through a new redeemer,
   - reverts with `HybridRequestsDisabledException` when `pricingMode == Average`.
 - Hard limit of `MAX_PENDING_REDEEMERS_PER_ACCOUNT` (10) pending redeemers per account.
-- Constructor deploys `MidasRedeemer` (master clone implementation), `MidasLiquidator` (set as `transferMaster`), and optionally `MidasRedemptionVaultPhantomToken` when `withDelayedWithdrawals` is true.
+- Constructor deploys `MidasRedeemer` (master clone implementation), `MidasLiquidator` (set as `transferMaster`; skipped if a non-zero `_transferMaster` is passed, in which case that address is used instead), and optionally `MidasRedemptionVaultPhantomToken` when `withDelayedWithdrawals` is true.
 
 Pricing modes (`MidasPricingMode`, immutable on the gateway and passed to the redeemer / depositor clones):
 
@@ -223,14 +223,18 @@ Purpose:
 
 Liquidator-specific assumptions:
 
-- Each gateway deploys its own `MidasLiquidator` in the constructor and sets it as `transferMaster`.
+- Each gateway either deploys its own `MidasLiquidator` in the constructor or is given an existing one, and sets it as `transferMaster`. One liquidator can serve several gateways (redemption and deposit), so a single liquidation may transfer redeemers/depositors of multiple gateways.
 - Liquidator supplies the full liquidation multicall (including redeemer transfers, collateral additions, withdrawals) externally.
 - Pending redemption value at liquidation time uses the same logic as normal collateral checks (current mToken data feed rate).
 
 Execution flow (`liquidateWithRedeemerTransfers`):
 
-1. Validates `gateway.transferMaster() == address(this)`.
-2. Validates gateway has a non-zero adapter in the credit account's credit manager.
+1. Scans the supplied multicall for `transferRedeemer` / `transferDepositor` calls. For each one, validates that:
+   - the call target is an adapter registered in the credit account's credit manager (`adapterToContract(target) != 0`),
+   - the adapter's target contract is a gateway of the matching type (`GATEWAY::MIDAS_REDEMPTION` for `transferRedeemer`, `GATEWAY::MIDAS_DEPOSIT` for `transferDepositor`),
+   - that gateway's `transferMaster() == address(this)`.
+   Any failure reverts with `NotValidGatewayException`. A multicall without transfer calls passes this step.
+2. Applies price updates and re-checks pause / loss-policy gates against the real liquidator.
 3. Pre-processes `addCollateral` calls in the supplied multicall: pulls tokens from `msg.sender` (liquidator) and approves credit manager.
 4. Sets `isTransferAllowed = true`.
 5. Calls `CreditFacade.liquidateCreditAccount(creditAccount, msg.sender, calls, lossPolicyData)`.

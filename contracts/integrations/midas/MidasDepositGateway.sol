@@ -90,6 +90,8 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     /// @param _withDelayedDeposits Whether to deploy a deposit phantom token for delayed deposits
     /// @param _pricingMode Pricing mode of pending deposit requests (initial rate, live rate, or live rate with
     ///        hybrid requests disabled)
+    /// @param _transferMaster Address of an existing transfer master (liquidator) to use; if zero, a new
+    ///        `MidasLiquidator` is deployed for this gateway
     /// @param _addressProvider Address of the Gearbox AddressProviderV3
     constructor(
         address _midasDepositVault,
@@ -100,6 +102,7 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
         uint256 _expectedDepositDuration,
         bool _withDelayedDeposits,
         MidasPricingMode _pricingMode,
+        address _transferMaster,
         address _addressProvider
     ) CACheckerTrait(_allowedMarketConfigurator) RedemptionLoggingTrait(_addressProvider) {
         midasDepositVault = _midasDepositVault;
@@ -126,7 +129,9 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
         masterDepositor = address(
             new MidasDepositor{salt: DEPOSIT_GATEWAY_SALT}(_midasDepositVault, _tokenIn, _referrerId, _pricingMode)
         );
-        transferMaster = address(new MidasLiquidator{salt: DEPOSIT_GATEWAY_SALT}());
+        transferMaster = _transferMaster == address(0)
+            ? address(new MidasLiquidator{salt: DEPOSIT_GATEWAY_SALT}())
+            : _transferMaster;
         phantomToken = _withDelayedDeposits
             ? address(new MidasDepositVaultPhantomToken{salt: DEPOSIT_GATEWAY_SALT}(address(this), mToken, _tokenIn))
             : address(0);

@@ -8,6 +8,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC20Mock} from "@gearbox-protocol/core-v3/contracts/test/mocks/token/ERC20Mock.sol";
 
 import {MidasDepositGateway} from "../../../../integrations/midas/MidasDepositGateway.sol";
+import {MidasLiquidator} from "../../../../integrations/midas/MidasLiquidator.sol";
 import {MidasDepositor} from "../../../../integrations/midas/MidasDepositor.sol";
 import {MidasDepositVaultPhantomToken} from "../../../../integrations/midas/MidasDepositVaultPhantomToken.sol";
 import {IMidasDepositGateway} from "../../../../integrations/midas/interfaces/IMidasDepositGateway.sol";
@@ -233,6 +234,7 @@ contract MidasDepositGatewayUnitTest is Test {
             DEPOSIT_DURATION,
             true,
             MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
         transferMaster = gateway.transferMaster();
@@ -268,6 +270,7 @@ contract MidasDepositGatewayUnitTest is Test {
             DEPOSIT_DURATION,
             true,
             pricingMode_,
+            address(0),
             address(addressProvider)
         );
         redemptionLogger.setGatewayAllowed(address(g), true);
@@ -289,6 +292,29 @@ contract MidasDepositGatewayUnitTest is Test {
                 "Data feed should be set only for live-rate modes"
             );
         }
+    }
+
+    /// @notice U:[MID-DG-1B]: Gateway deploys its own transfer master for zero address and uses the provided one otherwise
+    function test_U_MID_DG_01B_transfer_master_is_deployed_or_provided() public {
+        address deployedMaster = gateway.transferMaster();
+        assertTrue(deployedMaster != address(0), "Transfer master should be deployed for zero address");
+        assertEq(IVersion(deployedMaster).contractType(), "RWA_LIQUIDATOR::MIDAS", "Incorrect deployed master type");
+
+        address providedMaster = address(new MidasLiquidator());
+        MidasDepositGateway g = new MidasDepositGateway(
+            address(depositVault),
+            tokenIn,
+            REFERRER_ID,
+            MidasMode.Permissionless,
+            marketConfigurator,
+            DEPOSIT_DURATION,
+            true,
+            MidasPricingMode.Live,
+            providedMaster,
+            address(addressProvider)
+        );
+
+        assertEq(g.transferMaster(), providedMaster, "Should use the provided transfer master");
     }
 
     /// @notice U:[MID-DG-2]: `requestDeposit` creates a depositor and submits the request

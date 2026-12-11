@@ -8,6 +8,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC20Mock} from "@gearbox-protocol/core-v3/contracts/test/mocks/token/ERC20Mock.sol";
 
 import {MidasRedemptionGateway} from "../../../../integrations/midas/MidasRedemptionGateway.sol";
+import {MidasLiquidator} from "../../../../integrations/midas/MidasLiquidator.sol";
 import {MidasRedeemer} from "../../../../integrations/midas/MidasRedeemer.sol";
 import {MidasDegenNFT} from "../../../../integrations/midas/MidasDegenNFT.sol";
 import {MidasRedemptionVaultPhantomToken} from "../../../../integrations/midas/MidasRedemptionVaultPhantomToken.sol";
@@ -276,6 +277,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             true, // withDelayedWithdrawals
             MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
         redemptionLogger.setGatewayAllowed(address(gateway), true);
@@ -352,6 +354,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             false, // withDelayedWithdrawals
             MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
 
@@ -401,6 +404,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             true, // withDelayedWithdrawals
             pricingMode_,
+            address(0),
             address(addressProvider)
         );
         redemptionLogger.setGatewayAllowed(address(g), true);
@@ -422,6 +426,28 @@ contract MidasRedemptionGatewayUnitTest is Test {
                 "Data feed should be set only for live-rate modes"
             );
         }
+    }
+
+    /// @notice U:[MID-G-1E]: Gateway deploys its own transfer master for zero address and uses the provided one otherwise
+    function test_U_MID_G_01E_transfer_master_is_deployed_or_provided() public {
+        address deployedMaster = gateway.transferMaster();
+        assertTrue(deployedMaster != address(0), "Transfer master should be deployed for zero address");
+        assertEq(IVersion(deployedMaster).contractType(), "RWA_LIQUIDATOR::MIDAS", "Incorrect deployed master type");
+
+        address providedMaster = address(new MidasLiquidator());
+        MidasRedemptionGateway g = new MidasRedemptionGateway(
+            address(redemptionVault),
+            quoteToken,
+            MidasMode.Permissionless,
+            address(marketConfigurator),
+            REDEMPTION_DURATION,
+            true,
+            MidasPricingMode.Live,
+            providedMaster,
+            address(addressProvider)
+        );
+
+        assertEq(g.transferMaster(), providedMaster, "Should use the provided transfer master");
     }
 
     /// @notice U:[MID-G-8A]: Hybrid requests are rejected in `Average` pricing mode
@@ -473,6 +499,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             true,
             MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
 
@@ -495,6 +522,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             true,
             MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
     }
@@ -510,6 +538,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             true,
             MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
     }
@@ -808,6 +837,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             true,
             MidasPricingMode.Live,
+            address(0),
             address(loggerAddressProvider)
         );
         logger.setGatewayAllowed(address(gatewayWithLogger), true);
@@ -843,6 +873,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             true,
             MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
 
@@ -863,6 +894,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             true,
             MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
 
@@ -1054,6 +1086,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
             REDEMPTION_DURATION,
             true,
             MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
         redemptionLogger.setGatewayAllowed(address(controlledGateway), true);

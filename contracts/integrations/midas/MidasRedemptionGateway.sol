@@ -95,6 +95,8 @@ contract MidasRedemptionGateway is
     /// @param _withDelayedWithdrawals Whether to deploy a redemption phantom token for delayed withdrawals
     /// @param _pricingMode Pricing mode of pending redemption requests (initial rate, live rate, or live rate with
     ///        hybrid requests disabled)
+    /// @param _transferMaster Address of an existing transfer master (liquidator) to use; if zero, a new
+    ///        `MidasLiquidator` is deployed for this gateway
     /// @param _addressProvider Address of the Gearbox AddressProviderV3
     constructor(
         address _midasRedemptionVault,
@@ -104,6 +106,7 @@ contract MidasRedemptionGateway is
         uint256 _expectedRedemptionDuration,
         bool _withDelayedWithdrawals,
         MidasPricingMode _pricingMode,
+        address _transferMaster,
         address _addressProvider
     ) CACheckerTrait(_allowedMarketConfigurator) RedemptionLoggingTrait(_addressProvider) {
         midasRedemptionVault = _midasRedemptionVault;
@@ -127,7 +130,7 @@ contract MidasRedemptionGateway is
         }
 
         masterRedeemer = address(new MidasRedeemer{salt: SALT}(_midasRedemptionVault, _quoteToken, _pricingMode));
-        transferMaster = address(new MidasLiquidator{salt: SALT}());
+        transferMaster = _transferMaster == address(0) ? address(new MidasLiquidator{salt: SALT}()) : _transferMaster;
         phantomToken = _withDelayedWithdrawals
             ? address(new MidasRedemptionVaultPhantomToken{salt: SALT}(address(this), mToken, _quoteToken))
             : address(0);

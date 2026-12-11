@@ -5,6 +5,7 @@ pragma solidity ^0.8.23;
 
 import {Test} from "forge-std/Test.sol";
 
+import {IVersion} from "@gearbox-protocol/core-v3/contracts/interfaces/base/IVersion.sol";
 import {IACL} from "@gearbox-protocol/core-v3/contracts/interfaces/base/IACL.sol";
 import {IPriceFeedStore, PriceUpdate} from "@gearbox-protocol/core-v3/contracts/interfaces/base/IPriceFeedStore.sol";
 import {ICreditAccountV3} from "@gearbox-protocol/core-v3/contracts/interfaces/ICreditAccountV3.sol";
@@ -24,6 +25,11 @@ import {ERC20Mock} from "@gearbox-protocol/core-v3/contracts/test/mocks/token/ER
 import {MidasLiquidator} from "../../../../integrations/midas/MidasLiquidator.sol";
 import {IMidasLiquidator} from "../../../../integrations/midas/interfaces/IMidasLiquidator.sol";
 import {IMidasRedemptionGateway} from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
+import {IMidasDepositGateway} from "../../../../integrations/midas/interfaces/IMidasDepositGateway.sol";
+import {
+    IMidasRedemptionGatewayAdapter
+} from "../../../../integrations/midas/interfaces/IMidasRedemptionGatewayAdapter.sol";
+import {IMidasDepositGatewayAdapter} from "../../../../integrations/midas/interfaces/IMidasDepositGatewayAdapter.sol";
 import {LiquidationChecksTrait} from "../../../../integrations/common/LiquidationChecksTrait.sol";
 
 /// @dev Credit facade stand-in that records the liquidation call and observes transfer unlock
@@ -83,6 +89,8 @@ contract MidasLiquidatorUnitTest is Test {
     address creditAccount;
     address gateway;
     address gatewayAdapter;
+    address depositGateway;
+    address depositGatewayAdapter;
     address acl;
     address priceFeedStore;
     address liquidatorEOA;
@@ -100,6 +108,8 @@ contract MidasLiquidatorUnitTest is Test {
         creditAccount = makeAddr("CREDIT_ACCOUNT");
         gateway = makeAddr("GATEWAY");
         gatewayAdapter = makeAddr("GATEWAY_ADAPTER");
+        depositGateway = makeAddr("DEPOSIT_GATEWAY");
+        depositGatewayAdapter = makeAddr("DEPOSIT_GATEWAY_ADAPTER");
         acl = makeAddr("ACL");
         priceFeedStore = makeAddr("PRICE_FEED_STORE");
         liquidatorEOA = makeAddr("LIQUIDATOR_EOA");
@@ -111,12 +121,8 @@ contract MidasLiquidatorUnitTest is Test {
 
         vm.mockCall(creditAccount, abi.encodeCall(ICreditAccountV3.creditManager, ()), abi.encode(creditManager));
         vm.mockCall(creditManager, abi.encodeCall(ICreditManagerV3.creditFacade, ()), abi.encode(address(facadeMock)));
-        vm.mockCall(
-            creditManager, abi.encodeCall(ICreditManagerV3.contractToAdapter, (gateway)), abi.encode(gatewayAdapter)
-        );
-        vm.mockCall(
-            gateway, abi.encodeCall(IMidasRedemptionGateway.transferMaster, ()), abi.encode(address(liquidator))
-        );
+        _mockGateway(gateway, gatewayAdapter, "GATEWAY::MIDAS_REDEMPTION", address(liquidator));
+        _mockGateway(depositGateway, depositGatewayAdapter, "GATEWAY::MIDAS_DEPOSIT", address(liquidator));
 
         // LiquidationChecksTrait reads these from the facade address
         vm.mockCall(address(facadeMock), abi.encodeWithSignature("acl()"), abi.encode(acl));
@@ -144,6 +150,26 @@ contract MidasLiquidatorUnitTest is Test {
         );
     }
 
+    function _mockGateway(address gateway_, address adapter_, bytes32 contractType_, address transferMaster_) internal {
+        vm.mockCall(creditManager, abi.encodeCall(ICreditManagerV3.adapterToContract, (adapter_)), abi.encode(gateway_));
+        vm.mockCall(gateway_, abi.encodeCall(IVersion.contractType, ()), abi.encode(contractType_));
+        vm.mockCall(gateway_, abi.encodeCall(IMidasRedemptionGateway.transferMaster, ()), abi.encode(transferMaster_));
+    }
+
+    function _transferRedeemerCall(address adapter) internal pure returns (MultiCall memory) {
+        return MultiCall({
+            target: adapter,
+            callData: abi.encodeCall(IMidasRedemptionGatewayAdapter.transferRedeemer, (address(1), address(2)))
+        });
+    }
+
+    function _transferDepositorCall(address adapter) internal pure returns (MultiCall memory) {
+        return MultiCall({
+            target: adapter,
+            callData: abi.encodeCall(IMidasDepositGatewayAdapter.transferDepositor, (address(1), address(2)))
+        });
+    }
+
     /// @notice U:[MID-L-1]: Metadata works
     function test_U_MID_L_01_metadata() public view {
         assertEq(liquidator.contractType(), "RWA_LIQUIDATOR::MIDAS", "Incorrect contract type");
@@ -153,24 +179,88 @@ contract MidasLiquidatorUnitTest is Test {
 
     /// @notice U:[MID-L-2]: Reverts when gateway transfer master is not this liquidator
     function test_U_MID_L_02_reverts_for_invalid_transfer_master() public {
-        vm.mockCall(gateway, abi.encodeCall(IMidasRedemptionGateway.transferMaster, ()), abi.encode(makeAddr("OTHER")));
+        _mockGateway(gateway, gatewayAdapter, "GATEWAY::MIDAS_REDEMPTION", makeAddr("OTHER"));
 
-        MultiCall[] memory calls = new MultiCall[](0);
+        MultiCall[] memory calls = new MultiCall[](1);
+        calls[0] = _transferRedeemerCall(gatewayAdapter);
+
         vm.prank(liquidatorEOA);
         vm.expectRevert(IMidasLiquidator.NotValidGatewayException.selector);
-        liquidator.liquidateWithRedeemerTransfers(creditAccount, gateway, calls, "");
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
+
+        _mockGateway(depositGateway, depositGatewayAdapter, "GATEWAY::MIDAS_DEPOSIT", makeAddr("OTHER"));
+        calls[0] = _transferDepositorCall(depositGatewayAdapter);
+
+        vm.prank(liquidatorEOA);
+        vm.expectRevert(IMidasLiquidator.NotValidGatewayException.selector);
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
     }
 
-    /// @notice U:[MID-L-3]: Reverts when gateway is not registered on the credit manager
-    function test_U_MID_L_03_reverts_for_unregistered_gateway() public {
+    /// @notice U:[MID-L-3]: Reverts when the transfer call target is not an adapter of the credit manager
+    function test_U_MID_L_03_reverts_for_unregistered_adapter() public {
         vm.mockCall(
-            creditManager, abi.encodeCall(ICreditManagerV3.contractToAdapter, (gateway)), abi.encode(address(0))
+            creditManager, abi.encodeCall(ICreditManagerV3.adapterToContract, (gatewayAdapter)), abi.encode(address(0))
         );
 
-        MultiCall[] memory calls = new MultiCall[](0);
+        MultiCall[] memory calls = new MultiCall[](1);
+        calls[0] = _transferRedeemerCall(gatewayAdapter);
+
         vm.prank(liquidatorEOA);
         vm.expectRevert(IMidasLiquidator.NotValidGatewayException.selector);
-        liquidator.liquidateWithRedeemerTransfers(creditAccount, gateway, calls, "");
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
+    }
+
+    /// @notice U:[MID-L-3A]: Reverts when the adapter's target contract is a gateway of the wrong type
+    function test_U_MID_L_03A_reverts_for_wrong_gateway_type() public {
+        // redeemer transfer routed to a deposit gateway adapter
+        MultiCall[] memory calls = new MultiCall[](1);
+        calls[0] = _transferRedeemerCall(depositGatewayAdapter);
+
+        vm.prank(liquidatorEOA);
+        vm.expectRevert(IMidasLiquidator.NotValidGatewayException.selector);
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
+
+        // depositor transfer routed to a redemption gateway adapter
+        calls[0] = _transferDepositorCall(gatewayAdapter);
+
+        vm.prank(liquidatorEOA);
+        vm.expectRevert(IMidasLiquidator.NotValidGatewayException.selector);
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
+    }
+
+    /// @notice U:[MID-L-3B]: Transfers across several gateways of both types pass validation
+    function test_U_MID_L_03B_allows_transfers_across_multiple_gateways() public {
+        address gateway2 = makeAddr("GATEWAY_2");
+        address gatewayAdapter2 = makeAddr("GATEWAY_ADAPTER_2");
+        _mockGateway(gateway2, gatewayAdapter2, "GATEWAY::MIDAS_REDEMPTION", address(liquidator));
+
+        MultiCall[] memory calls = new MultiCall[](4);
+        calls[0] = _transferRedeemerCall(gatewayAdapter);
+        calls[1] = _transferRedeemerCall(gatewayAdapter2);
+        calls[2] = _transferDepositorCall(depositGatewayAdapter);
+        calls[3] = _transferRedeemerCall(gatewayAdapter);
+
+        vm.prank(liquidatorEOA);
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
+
+        assertEq(facadeMock.lastCallsLength(), 4, "All calls should be forwarded");
+        assertTrue(facadeMock.sawTransferAllowed(), "Transfers should be unlocked during facade call");
+    }
+
+    /// @notice U:[MID-L-3C]: A single invalid transfer call among valid ones reverts the liquidation
+    function test_U_MID_L_03C_reverts_if_any_transfer_call_is_invalid() public {
+        address badAdapter = makeAddr("BAD_ADAPTER");
+        vm.mockCall(
+            creditManager, abi.encodeCall(ICreditManagerV3.adapterToContract, (badAdapter)), abi.encode(address(0))
+        );
+
+        MultiCall[] memory calls = new MultiCall[](2);
+        calls[0] = _transferRedeemerCall(gatewayAdapter);
+        calls[1] = _transferRedeemerCall(badAdapter);
+
+        vm.prank(liquidatorEOA);
+        vm.expectRevert(IMidasLiquidator.NotValidGatewayException.selector);
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
     }
 
     /// @notice U:[MID-L-4]: Reverts when facade is paused and caller is not an emergency liquidator
@@ -180,7 +270,7 @@ contract MidasLiquidatorUnitTest is Test {
         MultiCall[] memory calls = new MultiCall[](0);
         vm.prank(liquidatorEOA);
         vm.expectRevert(LiquidationChecksTrait.CallerNotEmergencyLiquidatorException.selector);
-        liquidator.liquidateWithRedeemerTransfers(creditAccount, gateway, calls, "");
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
     }
 
     /// @notice U:[MID-L-5]: Reverts when loss policy rejects a bad-debt liquidation for the caller
@@ -201,7 +291,7 @@ contract MidasLiquidatorUnitTest is Test {
         MultiCall[] memory calls = new MultiCall[](0);
         vm.prank(liquidatorEOA);
         vm.expectRevert(CreditAccountNotLiquidatableWithLossException.selector);
-        liquidator.liquidateWithRedeemerTransfers(creditAccount, gateway, calls, "");
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
     }
 
     /// @notice U:[MID-L-6]: Applies leading price updates, strips them from facade calls, unlocks during call
@@ -221,7 +311,7 @@ contract MidasLiquidatorUnitTest is Test {
 
         bytes memory lossPolicyData = hex"aa";
         vm.prank(liquidatorEOA);
-        liquidator.liquidateWithRedeemerTransfers(creditAccount, gateway, calls, lossPolicyData);
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, lossPolicyData);
 
         assertEq(facadeMock.lastCreditAccount(), creditAccount, "Incorrect credit account");
         assertEq(facadeMock.lastTo(), liquidatorEOA, "Incorrect `to`");
@@ -247,7 +337,7 @@ contract MidasLiquidatorUnitTest is Test {
         });
 
         vm.prank(liquidatorEOA);
-        liquidator.liquidateWithRedeemerTransfers(creditAccount, gateway, calls, "");
+        liquidator.liquidateWithRedeemerTransfers(creditAccount, calls, "");
 
         assertEq(collateralToken.balanceOf(address(liquidator)), amount, "Tokens not forwarded to liquidator");
         assertEq(collateralToken.allowance(address(liquidator), creditManager), amount, "Missing CM allowance");
