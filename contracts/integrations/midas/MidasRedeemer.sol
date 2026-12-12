@@ -49,8 +49,8 @@ contract MidasRedeemer {
     address public immutable quoteToken;
 
     /// @notice Whether the redemption request was made with a non-zero instant share (hybrid)
-    /// @dev Hybrid requests are tracked because, in `Average` pricing mode, their valuation depends on the instant part
-    ///      that was paid out to the original account, so they must not change hands
+    /// @dev Hybrid requests are tracked because, in `Average` pricing mode, their valuation depends drops as mToken rate decreases,
+    ///      as such, they cannot be safely used as collateral and must be excluded from collateral computation.
     bool public isHybrid;
 
     /// @notice The request ID for the redemption request

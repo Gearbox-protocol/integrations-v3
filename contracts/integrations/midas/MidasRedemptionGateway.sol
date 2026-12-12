@@ -267,6 +267,8 @@ contract MidasRedemptionGateway is
     /// @param account The account to check
     /// @return pendingAmount The pending amount of quote token
     /// @return claimableAmount The claimable amount of quote token
+    /// @dev In `Average` pricing mode, pending amounts of hybrid redeemers are excluded from the sum (and therefore
+    ///      from the phantom token balance); claimable amounts are still counted
     function pendingAndClaimableTokenOutAmounts(address account)
         external
         view
@@ -274,7 +276,9 @@ contract MidasRedemptionGateway is
     {
         address[] memory redeemers_ = accountToPendingRedeemers[account].values();
         for (uint256 i = 0; i < redeemers_.length; ++i) {
-            pendingAmount += MidasRedeemer(redeemers_[i]).pendingTokenOutAmount();
+            if (pricingMode != MidasPricingMode.Average || !MidasRedeemer(redeemers_[i]).isHybrid()) {
+                pendingAmount += MidasRedeemer(redeemers_[i]).pendingTokenOutAmount();
+            }
             claimableAmount += MidasRedeemer(redeemers_[i]).claimableTokenOutAmount();
         }
     }

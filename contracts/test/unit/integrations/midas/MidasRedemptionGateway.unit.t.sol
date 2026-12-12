@@ -484,6 +484,75 @@ contract MidasRedemptionGatewayUnitTest is Test {
         assertFalse(MidasRedeemer(gateway.pendingRedeemers(address(account))[0]).isHybrid(), "Should not be hybrid");
     }
 
+    /// @notice U:[MID-G-8C]: Hybrid pending amounts are excluded from phantom collateral in `Average` mode
+    function test_U_MID_G_08C_pendingAndClaimable_excludes_hybrid_pending_in_average_mode() public {
+        MidasRedemptionGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        address caller = address(new CreditAccountMock(address(creditManager)));
+        creditManager.setBorrower(caller, borrower);
+
+        deal(mToken, caller, 100e18);
+        deal(quoteToken, address(redemptionVault), 100e18);
+        CreditAccountMock(caller).approveToken(mToken, address(g), 100e18);
+
+        vm.prank(caller);
+        g.requestRedeemHybrid(100e18, 2_500, 20e18, "");
+
+        address redeemer = g.pendingRedeemers(caller)[0];
+        uint256 redeemerPending = MidasRedeemer(redeemer).pendingTokenOutAmount();
+        assertTrue(redeemerPending > 0, "Redeemer should still report its Average pending amount");
+
+        (uint256 pending, uint256 claimable) = g.pendingAndClaimableTokenOutAmounts(caller);
+        assertEq(pending, 0, "Hybrid pending should be excluded from gateway sum");
+        assertEq(claimable, 0, "No claimable yet");
+        assertEq(
+            MidasRedemptionVaultPhantomToken(g.phantomToken()).balanceOf(caller),
+            0,
+            "Phantom balance should exclude hybrid pending"
+        );
+
+        // Claimable is still counted once settled on the redeemer
+        deal(quoteToken, redeemer, 40e18);
+        (pending, claimable) = g.pendingAndClaimableTokenOutAmounts(caller);
+        assertEq(pending, 0, "Hybrid pending should stay excluded");
+        assertEq(claimable, 40e18, "Claimable should still be counted");
+        assertEq(
+            MidasRedemptionVaultPhantomToken(g.phantomToken()).balanceOf(caller),
+            40e18,
+            "Phantom balance should include claimable only"
+        );
+    }
+
+    /// @notice U:[MID-G-8D]: Non-hybrid and non-Average hybrid pending amounts are included as usual
+    function test_U_MID_G_08D_pendingAndClaimable_includes_pending_outside_average_hybrid() public {
+        // Plain request in Average mode
+        MidasRedemptionGateway averageGateway = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        deal(mToken, address(account), 100e18);
+        account.approveToken(mToken, address(averageGateway), 100e18);
+
+        vm.prank(address(account));
+        averageGateway.requestRedeem(100e18, "");
+
+        address plainRedeemer = averageGateway.pendingRedeemers(address(account))[0];
+        (uint256 pending,) = averageGateway.pendingAndClaimableTokenOutAmounts(address(account));
+        assertEq(pending, MidasRedeemer(plainRedeemer).pendingTokenOutAmount(), "Plain Average pending should count");
+
+        // Hybrid request in Live mode
+        MidasRedemptionGateway liveGateway = _deployGatewayWithPricingMode(MidasPricingMode.Live);
+        address caller = address(new CreditAccountMock(address(creditManager)));
+        creditManager.setBorrower(caller, borrower);
+
+        deal(mToken, caller, 100e18);
+        deal(quoteToken, address(redemptionVault), 100e18);
+        CreditAccountMock(caller).approveToken(mToken, address(liveGateway), 100e18);
+
+        vm.prank(caller);
+        liveGateway.requestRedeemHybrid(100e18, 2_500, 20e18, "");
+
+        address hybridRedeemer = liveGateway.pendingRedeemers(caller)[0];
+        (pending,) = liveGateway.pendingAndClaimableTokenOutAmounts(caller);
+        assertEq(pending, MidasRedeemer(hybridRedeemer).pendingTokenOutAmount(), "Live hybrid pending should count");
+    }
+
     /// @notice U:[MID-G-2A]: Constructor reads access control from the redemption vault
     function test_U_MID_G_02A_constructor_reads_access_control() public {
         address accessControl = makeAddr("ACCESS_CONTROL");

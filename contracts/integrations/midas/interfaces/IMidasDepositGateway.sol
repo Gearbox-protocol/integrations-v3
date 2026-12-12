@@ -94,6 +94,9 @@ interface IMidasDepositGateway is IVersion, ICAChecker, IRedemptionLogging {
     function receiveGreenlist() external;
 
     /// @notice Returns the pending and claimable amounts of mToken for an account
+    /// @dev Pending amounts are valued according to the gateway's pricing mode. In `Average` pricing mode, pending
+    ///      amounts of hybrid depositors are excluded (valued as zero for collateral); claimable amounts are still
+    ///      counted. In other modes, and for non-hybrid depositors, pending amounts are included as usual.
     /// @param account Account to check
     /// @return pendingAmount Pending amount of mToken
     /// @return claimableAmount Claimable amount of mToken

@@ -379,6 +379,74 @@ contract MidasDepositGatewayUnitTest is Test {
         assertFalse(MidasDepositor(gateway.pendingDepositors(creditAccount)[0]).isHybrid(), "Should not be hybrid");
     }
 
+    /// @notice U:[MID-DG-3C]: Hybrid pending amounts are excluded from phantom collateral in `Average` mode
+    function test_U_MID_DG_03C_pendingAndClaimable_excludes_hybrid_pending_in_average_mode() public {
+        MidasDepositGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        address caller = address(new CreditAccountMock(creditManager));
+        CreditManagerMock(creditManager).setBorrower(caller, borrower);
+
+        deal(tokenIn, caller, 100e18);
+        deal(mToken, address(depositVault), 100e18);
+        CreditAccountMock(caller).approveToken(tokenIn, address(g), type(uint256).max);
+
+        vm.prank(caller);
+        g.requestDepositHybrid(100e18, 2_500, 20e18, "");
+
+        address depositor = g.pendingDepositors(caller)[0];
+        uint256 depositorPending = MidasDepositor(depositor).pendingTokenOutAmount();
+        assertTrue(depositorPending > 0, "Depositor should still report its Average pending amount");
+
+        (uint256 pending, uint256 claimable) = g.pendingAndClaimableTokenOutAmounts(caller);
+        assertEq(pending, 0, "Hybrid pending should be excluded from gateway sum");
+        assertEq(claimable, 0, "No claimable yet");
+        assertEq(
+            MidasDepositVaultPhantomToken(g.phantomToken()).balanceOf(caller),
+            0,
+            "Phantom balance should exclude hybrid pending"
+        );
+
+        deal(mToken, depositor, 40e18);
+        (pending, claimable) = g.pendingAndClaimableTokenOutAmounts(caller);
+        assertEq(pending, 0, "Hybrid pending should stay excluded");
+        assertEq(claimable, 40e18, "Claimable should still be counted");
+        assertEq(
+            MidasDepositVaultPhantomToken(g.phantomToken()).balanceOf(caller),
+            40e18,
+            "Phantom balance should include claimable only"
+        );
+    }
+
+    /// @notice U:[MID-DG-3D]: Non-hybrid and non-Average hybrid pending amounts are included as usual
+    function test_U_MID_DG_03D_pendingAndClaimable_includes_pending_outside_average_hybrid() public {
+        // Plain request in Average mode
+        MidasDepositGateway averageGateway = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        deal(tokenIn, creditAccount, 100e18);
+        CreditAccountMock(creditAccount).approveToken(tokenIn, address(averageGateway), type(uint256).max);
+
+        vm.prank(creditAccount);
+        averageGateway.requestDeposit(100e18, "");
+
+        address plainDepositor = averageGateway.pendingDepositors(creditAccount)[0];
+        (uint256 pending,) = averageGateway.pendingAndClaimableTokenOutAmounts(creditAccount);
+        assertEq(pending, MidasDepositor(plainDepositor).pendingTokenOutAmount(), "Plain Average pending should count");
+
+        // Hybrid request in Live mode
+        MidasDepositGateway liveGateway = _deployGatewayWithPricingMode(MidasPricingMode.Live);
+        address caller = address(new CreditAccountMock(creditManager));
+        CreditManagerMock(creditManager).setBorrower(caller, borrower);
+
+        deal(tokenIn, caller, 100e18);
+        deal(mToken, address(depositVault), 100e18);
+        CreditAccountMock(caller).approveToken(tokenIn, address(liveGateway), type(uint256).max);
+
+        vm.prank(caller);
+        liveGateway.requestDepositHybrid(100e18, 2_500, 20e18, "");
+
+        address hybridDepositor = liveGateway.pendingDepositors(caller)[0];
+        (pending,) = liveGateway.pendingAndClaimableTokenOutAmounts(caller);
+        assertEq(pending, MidasDepositor(hybridDepositor).pendingTokenOutAmount(), "Live hybrid pending should count");
+    }
+
     /// @notice U:[MID-DG-4]: `withdraw` drains claimable mToken from depositors
     function test_U_MID_DG_04_withdraw_works() public {
         deal(tokenIn, creditAccount, 100e18);

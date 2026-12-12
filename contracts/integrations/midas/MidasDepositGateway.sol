@@ -268,6 +268,8 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     /// @param account The account to check
     /// @return pendingAmount The pending amount of mToken
     /// @return claimableAmount The claimable amount of mToken
+    /// @dev In `Average` pricing mode, pending amounts of hybrid depositors are excluded from the sum (and therefore
+    ///      from the phantom token balance); claimable amounts are still counted
     function pendingAndClaimableTokenOutAmounts(address account)
         external
         view
@@ -275,7 +277,9 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     {
         address[] memory depositors_ = accountToPendingDepositors[account].values();
         for (uint256 i = 0; i < depositors_.length; ++i) {
-            pendingAmount += MidasDepositor(depositors_[i]).pendingTokenOutAmount();
+            if (pricingMode != MidasPricingMode.Average || !MidasDepositor(depositors_[i]).isHybrid()) {
+                pendingAmount += MidasDepositor(depositors_[i]).pendingTokenOutAmount();
+            }
             claimableAmount += MidasDepositor(depositors_[i]).claimableTokenOutAmount();
         }
     }

@@ -32,7 +32,8 @@ enum MidasPricingMode {
     ///      applied to the whole request (instant and delayed parts), and the value already received for the
     ///      instant part (at the initial rate stored on the request) is subtracted. This mirrors how Midas approves
     ///      hybrid requests with `isAvgRate = true`. For fully-delayed requests, this is equivalent to live pricing.
-    ///      Hybrid redeemers / depositors cannot be transferred to another account in this mode.
+    ///      Hybrid redeemers / depositors cannot be transferred to another account in this mode, and their pending
+    ///      amounts are excluded from `pendingAndClaimableTokenOutAmounts` (and therefore from phantom token balance).
     Average
 }
 
@@ -120,6 +121,9 @@ interface IMidasRedemptionGateway is IVersion, ICAChecker, IRedemptionLogging {
     /// @dev Pending amounts are valued according to the gateway's pricing mode: the initial `mTokenRate` stored on
     ///      the redemption request in `Initial`, the live mToken data feed rate in `Live`, and the live rate applied
     ///      to the whole request net of the instant part in `Average`.
+    /// @dev In `Average` pricing mode, pending amounts of hybrid redeemers are excluded (valued as zero for collateral);
+    ///      claimable amounts are still counted. In other modes, and for non-hybrid redeemers, pending amounts are
+    ///      included as usual.
     /// @param account Account to check
     /// @return pendingAmount Pending amount of quote token
     /// @return claimableAmount Claimable amount of quote token

@@ -109,7 +109,7 @@ Purpose:
 State model:
 
 - `accountToRedeemers[account]`: all redeemers ever created for the account (retained indefinitely).
-- `accountToPendingRedeemers[account]`: subset still contributing to phantom collateral (pending or claimable balance > 0).
+- `accountToPendingRedeemers[account]`: subset still contributing to phantom collateral (pending or claimable balance > 0). In `Average` mode, hybrid redeemers contribute only via claimable balance.
 
 Key behavior:
 
@@ -143,6 +143,8 @@ Key behavior:
   - if `checkBorrowerGreenlist`, `newAccount` must be greenlisted,
   - moves redeemer between accounts in both redeemer sets and updates redeemer `account`.
 - `pendingAndClaimableTokenOutAmounts(account)`: sums pending and claimable across pending redeemers.
+  - In `Average` pricing mode, pending amounts of hybrid redeemers are excluded (treated as zero for phantom collateral);
+    claimable amounts are still counted. In other modes, and for non-hybrid redeemers, pending amounts are included.
 - `requestRedeemHybrid(amountMTokenIn, instantShare, minReceiveAmountInstantShare, extraData)`:
   - same as `requestRedeem`, but `instantShare` of the amount is redeemed instantly to the caller and the rest is requested through a new redeemer,
   - the redeemer is marked `isHybrid`, which makes it non-transferable when `pricingMode == Average`.
@@ -159,6 +161,7 @@ Pricing modes (`MidasPricingMode`, immutable on the gateway and passed to the re
   - If the instant part is already worth at least the total, the delayed part is valued at 0 (Midas itself cannot approve such a request on the avg path).
   - For requests without an instant part this is equivalent to `Live`.
   - Redeemers / depositors created through a hybrid request are recorded (`isHybrid`, set whenever a hybrid function is called, even with a zero instant share) and **cannot be transferred** in this mode (`transferRedeemer` / `transferDepositor` revert with the usual transfer-not-allowed errors), since their valuation depends on the instant part paid out to the original account; this stops liquidators from taking such positions. Transfers of hybrid redeemers / depositors are unrestricted in `Initial` and `Live`.
+  - Hybrid pending amounts are also **excluded** from `pendingAndClaimableTokenOutAmounts` in this mode (and therefore from phantom token balance / collateral). Claimable balances on those redeemers / depositors are still counted. The redeemer / depositor's own `pendingTokenOutAmount()` still returns the Average valuation for set-management and informational use.
 - The same modes apply to `MidasDepositGateway` / `MidasDepositor` (the value of a pending deposit is converted to mToken instead of quote token).
 - The check is enforced only at the gateway; adapters simply bubble up the revert.
 
@@ -177,7 +180,7 @@ Key behavior:
 
 - One phantom token per gateway when delayed withdrawals are enabled, deployed in `MidasRedemptionGateway` constructor.
 - Underlying token metadata comes from `quoteToken` (name, symbol, decimals).
-- `balanceOf(account)` = `pendingAmount + claimableAmount` from `gateway.pendingAndClaimableTokenOutAmounts(account)`.
+- `balanceOf(account)` = `pendingAmount + claimableAmount` from `gateway.pendingAndClaimableTokenOutAmounts(account)` (so in `Average` mode hybrid pending amounts do not contribute).
 - Non-transferable phantom semantics inherited from `PhantomERC20`.
 - `getPhantomTokenInfo()` links phantom token to `(gateway, quoteToken)`.
 
