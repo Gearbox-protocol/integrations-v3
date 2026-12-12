@@ -20,20 +20,30 @@ import {RedemptionLoggingTrait} from "../common/RedemptionLoggingTrait.sol";
 import {ICAChecker} from "../common/interfaces/ICAChecker.sol";
 import {IMidasRedemptionVault} from "./interfaces/external/IMidasRedemptionVault.sol";
 import {IMidasAccessControl, STANDARD_GREENLISTED_ROLE} from "./interfaces/external/IMidasAccessControl.sol";
-import {IMidasGateway, MidasMode, MAX_PENDING_REDEEMERS_PER_ACCOUNT} from "./interfaces/IMidasGateway.sol";
+import {
+    IMidasRedemptionGateway,
+    MidasMode,
+    MidasPricingMode,
+    MAX_PENDING_REDEEMERS_PER_ACCOUNT
+} from "./interfaces/IMidasRedemptionGateway.sol";
 import {IMidasTransferMaster} from "./interfaces/IMidasTransferMaster.sol";
 
-bytes32 constant SALT = keccak256("MidasGateway");
+bytes32 constant SALT = keccak256("MidasRedemptionGateway");
 
-/// @title Midas Gateway
+/// @title Midas Redemption Gateway
 /// @notice Gateway that manages delayed Midas redemptions on behalf of Credit Accounts
 /// @dev Can optionally greenlist Credit Accounts and redeemers for permissioned tokens
-contract MidasGateway is ReentrancyGuardTrait, CACheckerTrait, RedemptionLoggingTrait, IMidasGateway {
+contract MidasRedemptionGateway is
+    ReentrancyGuardTrait,
+    CACheckerTrait,
+    RedemptionLoggingTrait,
+    IMidasRedemptionGateway
+{
     using EnumerableSet for EnumerableSet.AddressSet;
     using SafeERC20 for IERC20;
 
-    bytes32 public constant override contractType = "GATEWAY::MIDAS";
-    uint256 public constant override version = 3_11;
+    bytes32 public constant override contractType = "GATEWAY::MIDAS_REDEMPTION";
+    uint256 public constant override version = 3_13;
 
     /// @notice The mToken redemption vault
     address public immutable override midasRedemptionVault;
@@ -49,6 +59,9 @@ contract MidasGateway is ReentrancyGuardTrait, CACheckerTrait, RedemptionLogging
 
     /// @notice Access mode of the gateway
     MidasMode public immutable override mode;
+
+    /// @notice Pricing mode of pending redemption requests
+    MidasPricingMode public immutable override pricingMode;
 
     /// @notice Address of the mToken access control contract
     address public immutable override accessControl;
@@ -80,7 +93,10 @@ contract MidasGateway is ReentrancyGuardTrait, CACheckerTrait, RedemptionLogging
     /// @param _allowedMarketConfigurator Address of the market configurator of credit accounts that are allowed to interact with the gateway
     /// @param _expectedRedemptionDuration Expected duration of a redemption request (for informational purposes)
     /// @param _withDelayedWithdrawals Whether to deploy a redemption phantom token for delayed withdrawals
-    /// @param _priceWithdrawalsByCurrentRate Whether to price withdrawals by current or initial mToken rate
+    /// @param _pricingMode Pricing mode of pending redemption requests (initial rate, live rate, or live rate net of
+    ///        the instant part of hybrid requests)
+    /// @param _transferMaster Address of an existing transfer master (liquidator) to use; if zero, a new
+    ///        `MidasLiquidator` is deployed for this gateway
     /// @param _addressProvider Address of the Gearbox AddressProviderV3
     constructor(
         address _midasRedemptionVault,
@@ -89,12 +105,14 @@ contract MidasGateway is ReentrancyGuardTrait, CACheckerTrait, RedemptionLogging
         address _allowedMarketConfigurator,
         uint256 _expectedRedemptionDuration,
         bool _withDelayedWithdrawals,
-        bool _priceWithdrawalsByCurrentRate,
+        MidasPricingMode _pricingMode,
+        address _transferMaster,
         address _addressProvider
     ) CACheckerTrait(_allowedMarketConfigurator) RedemptionLoggingTrait(_addressProvider) {
         midasRedemptionVault = _midasRedemptionVault;
         quoteToken = _quoteToken;
         mode = _mode;
+        pricingMode = _pricingMode;
         mToken = IMidasRedemptionVault(_midasRedemptionVault).mToken();
 
         if (_mode == MidasMode.Permissionless) {
@@ -111,9 +129,8 @@ contract MidasGateway is ReentrancyGuardTrait, CACheckerTrait, RedemptionLogging
             }
         }
 
-        masterRedeemer =
-            address(new MidasRedeemer{salt: SALT}(_midasRedemptionVault, _quoteToken, _priceWithdrawalsByCurrentRate));
-        transferMaster = address(new MidasLiquidator{salt: SALT}());
+        masterRedeemer = address(new MidasRedeemer{salt: SALT}(_midasRedemptionVault, _quoteToken, _pricingMode));
+        transferMaster = _transferMaster == address(0) ? address(new MidasLiquidator{salt: SALT}()) : _transferMaster;
         phantomToken = _withDelayedWithdrawals
             ? address(new MidasRedemptionVaultPhantomToken{salt: SALT}(address(this), mToken, _quoteToken))
             : address(0);
@@ -131,6 +148,27 @@ contract MidasGateway is ReentrancyGuardTrait, CACheckerTrait, RedemptionLogging
 
         IERC20(mToken).safeTransferFrom(msg.sender, redeemer, amountMTokenIn);
         MidasRedeemer(redeemer).requestRedeem(amountMTokenIn);
+        _logRedemption(msg.sender, redeemer, extraData);
+    }
+
+    /// @notice Requests a redemption of mToken for quote token with part of redemption immediately fulfilled
+    /// @param amountMTokenIn Amount of mToken to redeem
+    /// @param instantShare Fraction (in bp) of the amount to redeem instantly
+    /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share (in 18 decimal format)
+    /// @param extraData Additional redemption data to log
+    /// @dev Every request gets its own redeemer clone, since Midas settles requests independently and a redeemer
+    ///      can only ever hold one of them
+    /// @dev The redeemer is marked as hybrid, so in `MidasPricingMode.Average` it cannot be transferred
+    function requestRedeemHybrid(
+        uint256 amountMTokenIn,
+        uint256 instantShare,
+        uint256 minReceiveAmountInstantShare,
+        bytes calldata extraData
+    ) external nonReentrant onlyEligibleAccount {
+        address redeemer = _makeNewRedeemerForAccount(msg.sender);
+
+        IERC20(mToken).safeTransferFrom(msg.sender, redeemer, amountMTokenIn);
+        MidasRedeemer(redeemer).requestRedeemHybrid(amountMTokenIn, instantShare, minReceiveAmountInstantShare);
         _logRedemption(msg.sender, redeemer, extraData);
     }
 
@@ -190,12 +228,15 @@ contract MidasGateway is ReentrancyGuardTrait, CACheckerTrait, RedemptionLogging
     /// @param newAccount The new account to transfer the redeemer to
     /// @dev Can only be used when account transfers are unlocked for a specific account - usually during liquidations
     /// @dev The redeemer is removed forever from pending redeemers, which means it can only be transferred once
+    /// @dev Redeemers with hybrid requests cannot be transferred in `MidasPricingMode.Average`, since their valuation
+    ///      depends on the instant part already paid out to the original account
     /// @dev Transfers to self and to the zero address are rejected: both would drop the redeemer from the pending
     ///      set with no way back, silently removing the position from collateral valuation
     function transferRedeemer(address redeemer, address newAccount) external nonReentrant onlyEligibleAccount {
         if (
             newAccount == msg.sender || newAccount == address(0)
                 || !accountToPendingRedeemers[msg.sender].contains(redeemer)
+                || (pricingMode == MidasPricingMode.Average && MidasRedeemer(redeemer).isHybrid())
                 || !IMidasTransferMaster(transferMaster).isTransferAllowed(msg.sender)
         ) {
             revert RedeemerTransferNotAllowedException();
@@ -226,6 +267,8 @@ contract MidasGateway is ReentrancyGuardTrait, CACheckerTrait, RedemptionLogging
     /// @param account The account to check
     /// @return pendingAmount The pending amount of quote token
     /// @return claimableAmount The claimable amount of quote token
+    /// @dev In `Average` pricing mode, pending amounts of hybrid redeemers are excluded from the sum (and therefore
+    ///      from the phantom token balance); claimable amounts are still counted
     function pendingAndClaimableTokenOutAmounts(address account)
         external
         view
@@ -233,7 +276,9 @@ contract MidasGateway is ReentrancyGuardTrait, CACheckerTrait, RedemptionLogging
     {
         address[] memory redeemers_ = accountToPendingRedeemers[account].values();
         for (uint256 i = 0; i < redeemers_.length; ++i) {
-            pendingAmount += MidasRedeemer(redeemers_[i]).pendingTokenOutAmount();
+            if (pricingMode != MidasPricingMode.Average || !MidasRedeemer(redeemers_[i]).isHybrid()) {
+                pendingAmount += MidasRedeemer(redeemers_[i]).pendingTokenOutAmount();
+            }
             claimableAmount += MidasRedeemer(redeemers_[i]).claimableTokenOutAmount();
         }
     }

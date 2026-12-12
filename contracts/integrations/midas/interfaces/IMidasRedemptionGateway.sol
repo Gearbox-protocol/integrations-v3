@@ -22,9 +22,24 @@ enum MidasMode {
     Permissioned
 }
 
-/// @title Midas Gateway interface
+/// @notice Pricing mode for pending (delayed) Midas requests
+enum MidasPricingMode {
+    /// @dev Pending requests are priced by the initial mToken rate stored on the request
+    Initial,
+    /// @dev Pending requests are priced by the live mToken rate from the mToken data feed
+    Live,
+    /// @dev Pending requests are priced by the average rate: the live mToken rate from the mToken data feed is
+    ///      applied to the whole request (instant and delayed parts), and the value already received for the
+    ///      instant part (at the initial rate stored on the request) is subtracted. This mirrors how Midas approves
+    ///      hybrid requests with `isAvgRate = true`. For fully-delayed requests, this is equivalent to live pricing.
+    ///      Hybrid redeemers / depositors cannot be transferred to another account in this mode, and their pending
+    ///      amounts are excluded from `pendingAndClaimableTokenOutAmounts` (and therefore from phantom token balance).
+    Average
+}
+
+/// @title Midas Redemption Gateway interface
 /// @notice External interface of the Midas delayed-redemption gateway
-interface IMidasGateway is IVersion, ICAChecker, IRedemptionLogging {
+interface IMidasRedemptionGateway is IVersion, ICAChecker, IRedemptionLogging {
     /// @dev Thrown when attempting to transfer a redeemer to a new account without permission
     error RedeemerTransferNotAllowedException();
     /// @dev Thrown when attempting to transfer a redeemer to a new account that is not greenlisted
@@ -58,6 +73,9 @@ interface IMidasGateway is IVersion, ICAChecker, IRedemptionLogging {
     /// @notice Access mode of the gateway
     function mode() external view returns (MidasMode);
 
+    /// @notice Pricing mode of pending redemption requests
+    function pricingMode() external view returns (MidasPricingMode);
+
     /// @notice Identifier of the vault's greenlisted role in Midas access control
     function greenlistedRole() external view returns (bytes32);
 
@@ -68,6 +86,18 @@ interface IMidasGateway is IVersion, ICAChecker, IRedemptionLogging {
     /// @param amountMTokenIn Amount of mToken to redeem
     /// @param extraData Additional redemption data to log
     function requestRedeem(uint256 amountMTokenIn, bytes calldata extraData) external;
+
+    /// @notice Requests a redemption of mToken for quote token with part of redemption immediately fulfilled
+    /// @param amountMTokenIn Amount of mToken to redeem
+    /// @param instantShare Fraction (in bp) of the amount to redeem instantly
+    /// @param minReceiveAmountInstantShare Minimum amount of quote token to receive for the instant share
+    /// @param extraData Additional redemption data to log
+    function requestRedeemHybrid(
+        uint256 amountMTokenIn,
+        uint256 instantShare,
+        uint256 minReceiveAmountInstantShare,
+        bytes calldata extraData
+    ) external;
 
     /// @notice Withdraws tokens from fulfilled redemption requests
     /// @param amount Amount of quote token to withdraw
@@ -81,15 +111,20 @@ interface IMidasGateway is IVersion, ICAChecker, IRedemptionLogging {
     /// @notice Transfers a redeemer to a new account
     /// @param redeemer The redeemer to transfer
     /// @param newAccount The new account to transfer the redeemer to
+    /// @dev Redeemers with hybrid requests cannot be transferred in `MidasPricingMode.Average`
     function transferRedeemer(address redeemer, address newAccount) external;
 
     /// @notice Grants the greenlisted role to the calling eligible credit account
     function receiveGreenlist() external;
 
     /// @notice Returns the pending and claimable amounts of quote token for an account, across all counted redeemers
-    /// @dev Pending amounts are valued using each redeemer's configured rate source: the live mToken data feed when
-    ///      the gateway was deployed with current-rate pricing, otherwise the initial `mTokenRate` stored on the
-    ///      redemption request.
+    /// @dev Pending amounts are valued according to the gateway's pricing mode: the initial `mTokenRate` stored on
+    ///      the redemption request in `Initial`, the live mToken data feed rate in `Live`, and the live rate applied
+    ///      to the whole request net of the instant part in `Average`.
+    ///      In every mode the request's fixed `feePercent` is netted out, matching Midas redemption payouts.
+    /// @dev In `Average` pricing mode, pending amounts of hybrid redeemers are excluded (valued as zero for collateral);
+    ///      claimable amounts are still counted. In other modes, and for non-hybrid redeemers, pending amounts are
+    ///      included as usual.
     /// @param account Account to check
     /// @return pendingAmount Pending amount of quote token
     /// @return claimableAmount Claimable amount of quote token

@@ -7,11 +7,16 @@ import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC20Mock} from "@gearbox-protocol/core-v3/contracts/test/mocks/token/ERC20Mock.sol";
 
-import {MidasGateway} from "../../../../integrations/midas/MidasGateway.sol";
+import {MidasRedemptionGateway} from "../../../../integrations/midas/MidasRedemptionGateway.sol";
+import {MidasLiquidator} from "../../../../integrations/midas/MidasLiquidator.sol";
 import {MidasRedeemer} from "../../../../integrations/midas/MidasRedeemer.sol";
 import {MidasDegenNFT} from "../../../../integrations/midas/MidasDegenNFT.sol";
 import {MidasRedemptionVaultPhantomToken} from "../../../../integrations/midas/MidasRedemptionVaultPhantomToken.sol";
-import {IMidasGateway, MidasMode} from "../../../../integrations/midas/interfaces/IMidasGateway.sol";
+import {
+    IMidasRedemptionGateway,
+    MidasMode,
+    MidasPricingMode
+} from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
 import {ICAChecker} from "../../../../integrations/common/interfaces/ICAChecker.sol";
 import {STANDARD_GREENLISTED_ROLE} from "../../../../integrations/midas/interfaces/external/IMidasAccessControl.sol";
 import {RedemptionLogger} from "../../../../integrations/common/RedemptionLogger.sol";
@@ -97,6 +102,33 @@ contract MidasRedemptionVaultMock {
         return currentRequestId;
     }
 
+    function redeemRequest(
+        address tokenOut,
+        uint256 amountMTokenIn,
+        address recipientRequest,
+        uint256 instantShare,
+        uint256,
+        address recipientInstant
+    ) external returns (uint256, uint256) {
+        IERC20(mToken).transferFrom(msg.sender, address(this), amountMTokenIn);
+
+        uint256 instantAmount = (amountMTokenIn * instantShare) / 10_000;
+        if (instantAmount > 0) {
+            IERC20(tokenOut).transfer(recipientInstant, instantAmount);
+        }
+
+        currentRequestId++;
+        _requests[currentRequestId] = Request({
+            sender: recipientRequest,
+            tokenOut: tokenOut,
+            status: 0,
+            amountMTokenIn: amountMTokenIn - instantAmount,
+            mTokenRate: 1e18,
+            tokenOutRate: 1e18
+        });
+        return (currentRequestId, instantAmount);
+    }
+
     function setStatus(uint256 requestId, uint8 status) external {
         _requests[requestId].status = status;
     }
@@ -104,10 +136,11 @@ contract MidasRedemptionVaultMock {
     function redeemRequests(uint256 requestId)
         external
         view
-        returns (address, address, uint8, uint256, uint256, uint256)
+        returns (address, address, uint8, uint256, uint256, uint256, uint256, uint256, uint256, uint256)
     {
         Request memory r = _requests[requestId];
-        return (r.sender, r.tokenOut, r.status, r.amountMTokenIn, r.mTokenRate, r.tokenOutRate);
+        // Match Midas V2 Request order: feePercent sits between status and amountMToken.
+        return (r.sender, r.tokenOut, r.status, 0, r.amountMTokenIn, r.mTokenRate, r.tokenOutRate, 0, 0, 0);
     }
 }
 
@@ -200,10 +233,10 @@ contract RedemptionLoggerAddressProviderMock is IAddressProvider {
     }
 }
 
-/// @title MidasGateway unit test
-/// @notice U:[MID-G]: Unit tests for MidasGateway
-contract MidasGatewayUnitTest is Test {
-    MidasGateway gateway;
+/// @title MidasRedemptionGateway unit test
+/// @notice U:[MID-G]: Unit tests for MidasRedemptionGateway
+contract MidasRedemptionGatewayUnitTest is Test {
+    MidasRedemptionGateway gateway;
     MidasRedemptionVaultMock redemptionVault;
     MidasDataFeedMock dataFeed;
     CreditManagerMock creditManager;
@@ -236,14 +269,15 @@ contract MidasGatewayUnitTest is Test {
         contractsRegister = new ContractsRegisterMock();
         marketConfigurator = new MarketConfiguratorMock(address(contractsRegister));
 
-        gateway = new MidasGateway(
+        gateway = new MidasRedemptionGateway(
             address(redemptionVault),
             quoteToken,
             MidasMode.Permissionless,
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true, // withDelayedWithdrawals
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
         redemptionLogger.setGatewayAllowed(address(gateway), true);
@@ -268,8 +302,8 @@ contract MidasGatewayUnitTest is Test {
 
     /// @notice U:[MID-G-1]: Constructor works as expected
     function test_U_MID_G_01_constructor_works() public view {
-        assertEq(gateway.contractType(), "GATEWAY::MIDAS", "Incorrect contract type");
-        assertEq(gateway.version(), 3_11, "Incorrect version");
+        assertEq(gateway.contractType(), "GATEWAY::MIDAS_REDEMPTION", "Incorrect contract type");
+        assertEq(gateway.version(), 3_13, "Incorrect version");
         assertEq(gateway.midasRedemptionVault(), address(redemptionVault), "Incorrect redemption vault");
         assertEq(gateway.mToken(), mToken, "Incorrect mToken");
         assertEq(gateway.quoteToken(), quoteToken, "Incorrect quote token");
@@ -294,7 +328,7 @@ contract MidasGatewayUnitTest is Test {
         MidasRedemptionVaultPhantomToken phantomToken = MidasRedemptionVaultPhantomToken(gateway.phantomToken());
 
         assertEq(phantomToken.contractType(), "PHANTOM_TOKEN::MIDAS_REDEMPTION", "Incorrect contract type");
-        assertEq(phantomToken.version(), 3_11, "Incorrect version");
+        assertEq(phantomToken.version(), 3_12, "Incorrect version");
         assertEq(phantomToken.gateway(), address(gateway), "Incorrect gateway");
         assertEq(phantomToken.underlying(), quoteToken, "Incorrect underlying");
         assertEq(phantomToken.decimals(), 18, "Incorrect decimals");
@@ -312,14 +346,15 @@ contract MidasGatewayUnitTest is Test {
 
     /// @notice U:[MID-G-1B]: Constructor skips phantom token when delayed withdrawals are disabled
     function test_U_MID_G_01B_constructor_skips_phantom_token_without_delayed_withdrawals() public {
-        MidasGateway gatewayWithoutPhantomToken = new MidasGateway(
+        MidasRedemptionGateway gatewayWithoutPhantomToken = new MidasRedemptionGateway(
             address(redemptionVault),
             quoteToken,
             MidasMode.Permissionless,
             address(marketConfigurator),
             REDEMPTION_DURATION,
             false, // withDelayedWithdrawals
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
 
@@ -328,7 +363,7 @@ contract MidasGatewayUnitTest is Test {
 
     /// @notice U:[MID-G-1C]: Separately deployed Degen NFT mirrors gateway access-control params
     function test_U_MID_G_01C_degen_nft_reads_gateway_params() public {
-        (MidasGateway permissionedGateway,, MidasAccessControlMock accessControl) =
+        (MidasRedemptionGateway permissionedGateway,, MidasAccessControlMock accessControl) =
             _deployAccessControlledGatewayWithAC(MidasMode.Permissioned);
 
         MidasDegenNFT degenNFT = new MidasDegenNFT(address(permissionedGateway));
@@ -344,7 +379,7 @@ contract MidasGatewayUnitTest is Test {
 
         bytes32 customRole = keccak256("CUSTOM_GREENLISTED_ROLE");
         redemptionVault.setGreenlistedRole(customRole);
-        (MidasGateway customRoleGateway,,) = _deployAccessControlledGatewayWithAC(MidasMode.Permissioned);
+        (MidasRedemptionGateway customRoleGateway,,) = _deployAccessControlledGatewayWithAC(MidasMode.Permissioned);
         MidasDegenNFT customRoleDegenNFT = new MidasDegenNFT(address(customRoleGateway));
 
         assertEq(
@@ -360,19 +395,178 @@ contract MidasGatewayUnitTest is Test {
         assertEq(customRoleDegenNFT.greenlistedRole(), customRole, "Incorrect custom greenlisted role");
     }
 
+    function _deployGatewayWithPricingMode(MidasPricingMode pricingMode_) internal returns (MidasRedemptionGateway g) {
+        g = new MidasRedemptionGateway(
+            address(redemptionVault),
+            quoteToken,
+            MidasMode.Permissionless,
+            address(marketConfigurator),
+            REDEMPTION_DURATION,
+            true, // withDelayedWithdrawals
+            pricingMode_,
+            address(0),
+            address(addressProvider)
+        );
+        redemptionLogger.setGatewayAllowed(address(g), true);
+    }
+
+    /// @notice U:[MID-G-1D]: Pricing mode is stored on the gateway and passed to the master redeemer
+    function test_U_MID_G_01D_pricing_mode_is_propagated() public {
+        MidasPricingMode[3] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live, MidasPricingMode.Average];
+
+        for (uint256 i; i < modes.length; ++i) {
+            MidasRedemptionGateway g = _deployGatewayWithPricingMode(modes[i]);
+            MidasRedeemer master = MidasRedeemer(g.masterRedeemer());
+
+            assertEq(uint8(g.pricingMode()), uint8(modes[i]), "Incorrect gateway pricing mode");
+            assertEq(uint8(master.pricingMode()), uint8(modes[i]), "Incorrect redeemer pricing mode");
+            assertEq(
+                master.mTokenDataFeed(),
+                modes[i] == MidasPricingMode.Initial ? address(0) : redemptionVault.mTokenDataFeed(),
+                "Data feed should be set only for live-rate modes"
+            );
+        }
+    }
+
+    /// @notice U:[MID-G-1E]: Gateway deploys its own transfer master for zero address and uses the provided one otherwise
+    function test_U_MID_G_01E_transfer_master_is_deployed_or_provided() public {
+        address deployedMaster = gateway.transferMaster();
+        assertTrue(deployedMaster != address(0), "Transfer master should be deployed for zero address");
+        assertEq(IVersion(deployedMaster).contractType(), "RWA_LIQUIDATOR::MIDAS", "Incorrect deployed master type");
+
+        address providedMaster = address(new MidasLiquidator());
+        MidasRedemptionGateway g = new MidasRedemptionGateway(
+            address(redemptionVault),
+            quoteToken,
+            MidasMode.Permissionless,
+            address(marketConfigurator),
+            REDEMPTION_DURATION,
+            true,
+            MidasPricingMode.Live,
+            providedMaster,
+            address(addressProvider)
+        );
+
+        assertEq(g.transferMaster(), providedMaster, "Should use the provided transfer master");
+    }
+
+    /// @notice U:[MID-G-8A]: Hybrid requests work in all pricing modes and mark the redeemer as hybrid
+    function test_U_MID_G_08A_requestRedeemHybrid_works_in_all_modes() public {
+        MidasPricingMode[3] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live, MidasPricingMode.Average];
+
+        for (uint256 i; i < modes.length; ++i) {
+            MidasRedemptionGateway g = _deployGatewayWithPricingMode(modes[i]);
+            address caller = address(new CreditAccountMock(address(creditManager)));
+            creditManager.setBorrower(caller, borrower);
+
+            deal(mToken, caller, 100e18);
+            deal(quoteToken, address(redemptionVault), 100e18);
+            CreditAccountMock(caller).approveToken(mToken, address(g), 100e18);
+
+            vm.prank(caller);
+            g.requestRedeemHybrid(100e18, 2_500, 20e18, "");
+
+            assertEq(IERC20(quoteToken).balanceOf(caller), 25e18, "CA should receive instant share");
+            address[] memory redeemers = g.pendingRedeemers(caller);
+            assertEq(redeemers.length, 1, "Should keep delayed redeemer");
+            assertTrue(MidasRedeemer(redeemers[0]).isHybrid(), "Redeemer should be marked as hybrid");
+        }
+    }
+
+    /// @notice U:[MID-G-8B]: Plain requests do not mark the redeemer as hybrid
+    function test_U_MID_G_08B_requestRedeem_does_not_mark_redeemer_as_hybrid() public {
+        deal(mToken, address(account), 100e18);
+        account.approveToken(mToken, address(gateway), 100e18);
+
+        vm.prank(address(account));
+        gateway.requestRedeem(100e18, "");
+
+        assertFalse(MidasRedeemer(gateway.pendingRedeemers(address(account))[0]).isHybrid(), "Should not be hybrid");
+    }
+
+    /// @notice U:[MID-G-8C]: Hybrid pending amounts are excluded from phantom collateral in `Average` mode
+    function test_U_MID_G_08C_pendingAndClaimable_excludes_hybrid_pending_in_average_mode() public {
+        MidasRedemptionGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        address caller = address(new CreditAccountMock(address(creditManager)));
+        creditManager.setBorrower(caller, borrower);
+
+        deal(mToken, caller, 100e18);
+        deal(quoteToken, address(redemptionVault), 100e18);
+        CreditAccountMock(caller).approveToken(mToken, address(g), 100e18);
+
+        vm.prank(caller);
+        g.requestRedeemHybrid(100e18, 2_500, 20e18, "");
+
+        address redeemer = g.pendingRedeemers(caller)[0];
+        uint256 redeemerPending = MidasRedeemer(redeemer).pendingTokenOutAmount();
+        assertTrue(redeemerPending > 0, "Redeemer should still report its Average pending amount");
+
+        (uint256 pending, uint256 claimable) = g.pendingAndClaimableTokenOutAmounts(caller);
+        assertEq(pending, 0, "Hybrid pending should be excluded from gateway sum");
+        assertEq(claimable, 0, "No claimable yet");
+        assertEq(
+            MidasRedemptionVaultPhantomToken(g.phantomToken()).balanceOf(caller),
+            0,
+            "Phantom balance should exclude hybrid pending"
+        );
+
+        // Claimable is still counted once settled on the redeemer
+        deal(quoteToken, redeemer, 40e18);
+        (pending, claimable) = g.pendingAndClaimableTokenOutAmounts(caller);
+        assertEq(pending, 0, "Hybrid pending should stay excluded");
+        assertEq(claimable, 40e18, "Claimable should still be counted");
+        assertEq(
+            MidasRedemptionVaultPhantomToken(g.phantomToken()).balanceOf(caller),
+            40e18,
+            "Phantom balance should include claimable only"
+        );
+    }
+
+    /// @notice U:[MID-G-8D]: Non-hybrid and non-Average hybrid pending amounts are included as usual
+    function test_U_MID_G_08D_pendingAndClaimable_includes_pending_outside_average_hybrid() public {
+        // Plain request in Average mode
+        MidasRedemptionGateway averageGateway = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        deal(mToken, address(account), 100e18);
+        account.approveToken(mToken, address(averageGateway), 100e18);
+
+        vm.prank(address(account));
+        averageGateway.requestRedeem(100e18, "");
+
+        address plainRedeemer = averageGateway.pendingRedeemers(address(account))[0];
+        (uint256 pending,) = averageGateway.pendingAndClaimableTokenOutAmounts(address(account));
+        assertEq(pending, MidasRedeemer(plainRedeemer).pendingTokenOutAmount(), "Plain Average pending should count");
+
+        // Hybrid request in Live mode
+        MidasRedemptionGateway liveGateway = _deployGatewayWithPricingMode(MidasPricingMode.Live);
+        address caller = address(new CreditAccountMock(address(creditManager)));
+        creditManager.setBorrower(caller, borrower);
+
+        deal(mToken, caller, 100e18);
+        deal(quoteToken, address(redemptionVault), 100e18);
+        CreditAccountMock(caller).approveToken(mToken, address(liveGateway), 100e18);
+
+        vm.prank(caller);
+        liveGateway.requestRedeemHybrid(100e18, 2_500, 20e18, "");
+
+        address hybridRedeemer = liveGateway.pendingRedeemers(caller)[0];
+        (pending,) = liveGateway.pendingAndClaimableTokenOutAmounts(caller);
+        assertEq(pending, MidasRedeemer(hybridRedeemer).pendingTokenOutAmount(), "Live hybrid pending should count");
+    }
+
     /// @notice U:[MID-G-2A]: Constructor reads access control from the redemption vault
     function test_U_MID_G_02A_constructor_reads_access_control() public {
         address accessControl = makeAddr("ACCESS_CONTROL");
         redemptionVault.setAccessControl(accessControl);
 
-        MidasGateway controlledGateway = new MidasGateway(
+        MidasRedemptionGateway controlledGateway = new MidasRedemptionGateway(
             address(redemptionVault),
             quoteToken,
             MidasMode.RestrictedInterface,
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
 
@@ -387,29 +581,31 @@ contract MidasGatewayUnitTest is Test {
     /// @notice U:[MID-G-2C]: Constructor reverts when market configurator is not set
     function test_U_MID_G_02C_constructor_reverts_when_market_configurator_not_set() public {
         vm.expectRevert(ICAChecker.MarketConfiguratorNotSetException.selector);
-        new MidasGateway(
+        new MidasRedemptionGateway(
             address(redemptionVault),
             quoteToken,
             MidasMode.Permissionless,
             address(0),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
     }
 
     /// @notice U:[MID-G-3]: Constructor reverts when non-permissionless mode has no vault access control
     function test_U_MID_G_03_constructor_reverts_when_access_control_not_set() public {
-        vm.expectRevert(IMidasGateway.AccessControlNotSetException.selector);
-        new MidasGateway(
+        vm.expectRevert(IMidasRedemptionGateway.AccessControlNotSetException.selector);
+        new MidasRedemptionGateway(
             address(redemptionVault),
             quoteToken,
             MidasMode.RestrictedInterface,
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
     }
@@ -425,7 +621,7 @@ contract MidasGatewayUnitTest is Test {
 
     /// @notice U:[MID-G-6A]: Access-controlled gateways revert for non-credit-account callers
     function test_U_MID_G_06A_reverts_for_ineligible_caller_when_access_controlled() public {
-        (MidasGateway controlledGateway,) = _deployAccessControlledGateway(MidasMode.RestrictedInterface);
+        (MidasRedemptionGateway controlledGateway,) = _deployAccessControlledGateway(MidasMode.RestrictedInterface);
 
         address notCreditAccount = address(new NonCreditAccountMock());
 
@@ -543,7 +739,7 @@ contract MidasGatewayUnitTest is Test {
         redemptionVault.setStatus(1, 1);
 
         vm.prank(address(account));
-        vm.expectRevert(IMidasGateway.InsufficientBalanceException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.InsufficientBalanceException.selector);
         gateway.withdraw(99e18);
     }
 
@@ -574,6 +770,66 @@ contract MidasGatewayUnitTest is Test {
         assertEq(IERC20(quoteToken).balanceOf(newAccount), 50e18, "New account did not receive quote token");
     }
 
+    function _requestAndUnlock(MidasRedemptionGateway g, bool hybrid) internal returns (address redeemer) {
+        deal(mToken, address(account), 100e18);
+        deal(quoteToken, address(redemptionVault), 100e18);
+        account.approveToken(mToken, address(g), 100e18);
+
+        vm.prank(address(account));
+        if (hybrid) {
+            g.requestRedeemHybrid(100e18, 2_500, 20e18, "");
+        } else {
+            g.requestRedeem(100e18, "");
+        }
+
+        redeemer = g.pendingRedeemers(address(account))[0];
+
+        // Slot 0 packs the reentrancy status with `MidasLiquidator.transferableRedeemerOwner`
+        vm.store(
+            g.transferMaster(),
+            bytes32(uint256(0)),
+            bytes32(uint256(uint8(1)) | (uint256(uint160(address(account))) << 8))
+        );
+    }
+
+    /// @notice U:[MID-G-11A]: Hybrid redeemers cannot be transferred in `Average` mode
+    function test_U_MID_G_11A_transferRedeemer_reverts_for_hybrid_in_average_mode() public {
+        MidasRedemptionGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        address redeemer = _requestAndUnlock(g, true);
+
+        vm.prank(address(account));
+        vm.expectRevert(IMidasRedemptionGateway.RedeemerTransferNotAllowedException.selector);
+        g.transferRedeemer(redeemer, newAccount);
+
+        assertEq(g.pendingRedeemers(address(account)).length, 1, "Redeemer should stay with the account");
+    }
+
+    /// @notice U:[MID-G-11B]: Non-hybrid redeemers can be transferred in `Average` mode
+    function test_U_MID_G_11B_transferRedeemer_works_for_plain_in_average_mode() public {
+        MidasRedemptionGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        address redeemer = _requestAndUnlock(g, false);
+
+        vm.prank(address(account));
+        g.transferRedeemer(redeemer, newAccount);
+
+        assertEq(MidasRedeemer(redeemer).account(), newAccount, "Redeemer account not updated");
+    }
+
+    /// @notice U:[MID-G-11C]: Hybrid redeemers can be transferred in `Initial` and `Live` modes
+    function test_U_MID_G_11C_transferRedeemer_works_for_hybrid_in_non_average_modes() public {
+        MidasPricingMode[2] memory modes = [MidasPricingMode.Initial, MidasPricingMode.Live];
+
+        for (uint256 i; i < modes.length; ++i) {
+            MidasRedemptionGateway g = _deployGatewayWithPricingMode(modes[i]);
+            address redeemer = _requestAndUnlock(g, true);
+
+            vm.prank(address(account));
+            g.transferRedeemer(redeemer, newAccount);
+
+            assertEq(MidasRedeemer(redeemer).account(), newAccount, "Redeemer account not updated");
+        }
+    }
+
     /// @notice U:[MID-G-12]: `transferRedeemer` reverts when transfer not allowed
     function test_U_MID_G_12_transferRedeemer_reverts_when_not_allowed() public {
         uint256 amountMToken = 100e18;
@@ -587,7 +843,7 @@ contract MidasGatewayUnitTest is Test {
         _clearTransferAllowed();
 
         vm.prank(address(account));
-        vm.expectRevert(IMidasGateway.RedeemerTransferNotAllowedException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.RedeemerTransferNotAllowedException.selector);
         gateway.transferRedeemer(redeemer, newAccount);
     }
 
@@ -604,7 +860,7 @@ contract MidasGatewayUnitTest is Test {
         _setTransferAllowedFor(newAccount);
 
         vm.prank(address(account));
-        vm.expectRevert(IMidasGateway.RedeemerTransferNotAllowedException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.RedeemerTransferNotAllowedException.selector);
         gateway.transferRedeemer(redeemer, newAccount);
     }
 
@@ -613,7 +869,7 @@ contract MidasGatewayUnitTest is Test {
         _setTransferAllowedFor(address(account));
 
         vm.prank(address(account));
-        vm.expectRevert(IMidasGateway.RedeemerTransferNotAllowedException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.RedeemerTransferNotAllowedException.selector);
         gateway.transferRedeemer(makeAddr("UNKNOWN_REDEEMER"), newAccount);
     }
 
@@ -637,7 +893,7 @@ contract MidasGatewayUnitTest is Test {
 
         _setTransferAllowedFor(address(recipient));
         vm.prank(address(recipient));
-        vm.expectRevert(IMidasGateway.RedeemerTransferNotAllowedException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.RedeemerTransferNotAllowedException.selector);
         gateway.transferRedeemer(redeemer, address(account));
     }
 
@@ -656,7 +912,7 @@ contract MidasGatewayUnitTest is Test {
         _setTransferAllowedFor(address(account));
 
         vm.prank(address(account));
-        vm.expectRevert(IMidasGateway.RedeemerTransferNotAllowedException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.RedeemerTransferNotAllowedException.selector);
         gateway.transferRedeemer(redeemer, address(account));
     }
 
@@ -675,7 +931,7 @@ contract MidasGatewayUnitTest is Test {
         _setTransferAllowedFor(address(account));
 
         vm.prank(address(account));
-        vm.expectRevert(IMidasGateway.RedeemerTransferNotAllowedException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.RedeemerTransferNotAllowedException.selector);
         gateway.transferRedeemer(redeemer, address(0));
     }
 
@@ -690,7 +946,7 @@ contract MidasGatewayUnitTest is Test {
             gateway.requestRedeem(1e18, "");
         }
 
-        vm.expectRevert(IMidasGateway.MaxPendingRedeemersPerAccountException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.MaxPendingRedeemersPerAccountException.selector);
         gateway.requestRedeem(1e18, "");
         vm.stopPrank();
     }
@@ -700,14 +956,15 @@ contract MidasGatewayUnitTest is Test {
         RedemptionLogger logger = new RedemptionLogger(address(this));
         RedemptionLoggerAddressProviderMock loggerAddressProvider =
             new RedemptionLoggerAddressProviderMock(address(logger));
-        MidasGateway gatewayWithLogger = new MidasGateway(
+        MidasRedemptionGateway gatewayWithLogger = new MidasRedemptionGateway(
             address(redemptionVault),
             quoteToken,
             MidasMode.Permissionless,
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
+            address(0),
             address(loggerAddressProvider)
         );
         logger.setGatewayAllowed(address(gatewayWithLogger), true);
@@ -735,14 +992,15 @@ contract MidasGatewayUnitTest is Test {
         redemptionVault.setAccessControl(accessControl);
         redemptionVault.setGreenlistedRole(customRole);
 
-        MidasGateway controlledGateway = new MidasGateway(
+        MidasRedemptionGateway controlledGateway = new MidasRedemptionGateway(
             address(redemptionVault),
             quoteToken,
             MidasMode.RestrictedInterface,
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
 
@@ -755,14 +1013,15 @@ contract MidasGatewayUnitTest is Test {
         redemptionVault.setAccessControl(accessControl);
         // greenlistedRole unsupported => falls back to STANDARD
 
-        MidasGateway controlledGateway = new MidasGateway(
+        MidasRedemptionGateway controlledGateway = new MidasRedemptionGateway(
             address(redemptionVault),
             quoteToken,
             MidasMode.RestrictedInterface,
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
 
@@ -772,7 +1031,7 @@ contract MidasGatewayUnitTest is Test {
     /// @notice U:[MID-G-19]: `receiveGreenlist` grants the greenlisted role in Permissioned mode
     function test_U_MID_G_19_receiveGreenlist_works_in_permissioned_mode() public {
         (
-            MidasGateway permissionedGateway,
+            MidasRedemptionGateway permissionedGateway,
             ContractsRegisterMock contractsRegister,
             MidasAccessControlMock accessControl
         ) = _deployAccessControlledGatewayWithAC(MidasMode.Permissioned);
@@ -790,7 +1049,7 @@ contract MidasGatewayUnitTest is Test {
     /// @notice U:[MID-G-20]: `receiveGreenlist` works in RestrictedInterface and reverts in Permissionless
     function test_U_MID_G_20_receiveGreenlist_reverts_in_permissionless_mode() public {
         (
-            MidasGateway restrictedGateway,
+            MidasRedemptionGateway restrictedGateway,
             ContractsRegisterMock contractsRegister,
             MidasAccessControlMock accessControl
         ) = _deployAccessControlledGatewayWithAC(MidasMode.RestrictedInterface);
@@ -804,7 +1063,7 @@ contract MidasGatewayUnitTest is Test {
         );
 
         vm.prank(address(account));
-        vm.expectRevert(IMidasGateway.GreenlistRequestedInNonPermissionedModeException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.GreenlistRequestedInNonPermissionedModeException.selector);
         gateway.receiveGreenlist();
     }
 
@@ -814,12 +1073,13 @@ contract MidasGatewayUnitTest is Test {
         assertTrue(eligible, "Permissionless owners should be eligible");
         assertEq(token, mToken, "Incorrect mToken");
 
-        (MidasGateway restrictedGateway,,) = _deployAccessControlledGatewayWithAC(MidasMode.RestrictedInterface);
+        (MidasRedemptionGateway restrictedGateway,,) =
+            _deployAccessControlledGatewayWithAC(MidasMode.RestrictedInterface);
         (eligible, token) = restrictedGateway.isEligibleAccountOwner(borrower);
         assertTrue(eligible, "RestrictedInterface owners should be eligible");
         assertEq(token, mToken, "Incorrect mToken");
 
-        (MidasGateway permissionedGateway,, MidasAccessControlMock accessControl) =
+        (MidasRedemptionGateway permissionedGateway,, MidasAccessControlMock accessControl) =
             _deployAccessControlledGatewayWithAC(MidasMode.Permissioned);
         (eligible, token) = permissionedGateway.isEligibleAccountOwner(borrower);
         assertFalse(eligible, "Permissioned owner should not be eligible yet");
@@ -833,7 +1093,7 @@ contract MidasGatewayUnitTest is Test {
 
     /// @notice U:[MID-G-22]: Permissioned mode rejects non-greenlisted borrowers
     function test_U_MID_G_22_permissioned_mode_reverts_for_non_greenlisted_borrower() public {
-        (MidasGateway permissionedGateway, ContractsRegisterMock contractsRegister,) =
+        (MidasRedemptionGateway permissionedGateway, ContractsRegisterMock contractsRegister,) =
             _deployAccessControlledGatewayWithAC(MidasMode.Permissioned);
         contractsRegister.setCreditManager(address(creditManager), true);
 
@@ -848,7 +1108,7 @@ contract MidasGatewayUnitTest is Test {
     /// @notice U:[MID-G-23]: `transferRedeemer` reverts when new account is not greenlisted in Permissioned mode
     function test_U_MID_G_23_transferRedeemer_reverts_when_new_account_not_greenlisted() public {
         (
-            MidasGateway permissionedGateway,
+            MidasRedemptionGateway permissionedGateway,
             ContractsRegisterMock contractsRegister,
             MidasAccessControlMock accessControl
         ) = _deployAccessControlledGatewayWithAC(MidasMode.Permissioned);
@@ -868,14 +1128,14 @@ contract MidasGatewayUnitTest is Test {
         vm.store(permissionedGateway.transferMaster(), bytes32(uint256(0)), bytes32(packed));
 
         vm.prank(address(account));
-        vm.expectRevert(IMidasGateway.NewAccountNotGreenlistedException.selector);
+        vm.expectRevert(IMidasRedemptionGateway.NewAccountNotGreenlistedException.selector);
         permissionedGateway.transferRedeemer(redeemer, newAccount);
     }
 
     /// @notice U:[MID-G-24A]: Redeemers are greenlisted once on creation and never revoked
     function test_U_MID_G_24A_requestRedeem_grants_greenlist_permanently() public {
         (
-            MidasGateway controlledGateway,
+            MidasRedemptionGateway controlledGateway,
             ContractsRegisterMock contractsRegister,
             MidasAccessControlMock accessControl
         ) = _deployAccessControlledGatewayWithAC(MidasMode.RestrictedInterface);
@@ -926,7 +1186,7 @@ contract MidasGatewayUnitTest is Test {
 
     function _deployAccessControlledGateway(MidasMode mode_)
         internal
-        returns (MidasGateway controlledGateway, ContractsRegisterMock contractsRegister)
+        returns (MidasRedemptionGateway controlledGateway, ContractsRegisterMock contractsRegister)
     {
         (controlledGateway, contractsRegister,) = _deployAccessControlledGatewayWithAC(mode_);
     }
@@ -934,7 +1194,7 @@ contract MidasGatewayUnitTest is Test {
     function _deployAccessControlledGatewayWithAC(MidasMode mode_)
         internal
         returns (
-            MidasGateway controlledGateway,
+            MidasRedemptionGateway controlledGateway,
             ContractsRegisterMock contractsRegister,
             MidasAccessControlMock accessControl
         )
@@ -945,14 +1205,15 @@ contract MidasGatewayUnitTest is Test {
         contractsRegister = new ContractsRegisterMock();
         MarketConfiguratorMock marketConfigurator = new MarketConfiguratorMock(address(contractsRegister));
 
-        controlledGateway = new MidasGateway(
+        controlledGateway = new MidasRedemptionGateway(
             address(redemptionVault),
             quoteToken,
             mode_,
             address(marketConfigurator),
             REDEMPTION_DURATION,
             true,
-            true, // priceWithdrawalsByCurrentRate
+            MidasPricingMode.Live,
+            address(0),
             address(addressProvider)
         );
         redemptionLogger.setGatewayAllowed(address(controlledGateway), true);

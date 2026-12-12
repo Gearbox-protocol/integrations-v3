@@ -10,17 +10,18 @@ import {IMidasTransferMaster} from "./IMidasTransferMaster.sol";
 /// @title Midas liquidator interface
 /// @notice Liquidation entry point that unlocks redeemer transfers for the duration of the liquidation
 interface IMidasLiquidator is IMidasTransferMaster {
-    /// @dev Thrown when the passed gateway is not a valid Midas gateway for the liquidated account
+    /// @notice Thrown when a redeemer / depositor transfer call targets an adapter that is not registered in the
+    ///         credit manager, whose gateway is of the wrong type, or whose transfer master is not this contract
     error NotValidGatewayException();
 
-    /// @notice Liquidates a credit account, allowing the liquidator's calls to transfer its redeemers
+    /// @notice Liquidates a credit account, allowing the liquidator's calls to transfer its redeemers and depositors
     /// @param creditAccount Credit account to liquidate
-    /// @param gateway Midas gateway whose redeemers are transferred during the liquidation
     /// @param calls Liquidator-supplied multicall forwarded to the credit facade
     /// @param lossPolicyData Loss policy data forwarded to the credit facade
+    /// @dev Every `transferRedeemer` / `transferDepositor` call in `calls` must target an adapter of the credit
+    ///      account's credit manager whose gateway is of the matching type and uses this contract as transfer master
     function liquidateWithRedeemerTransfers(
         address creditAccount,
-        address gateway,
         MultiCall[] calldata calls,
         bytes memory lossPolicyData
     ) external;
