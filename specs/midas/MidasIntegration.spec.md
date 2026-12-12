@@ -79,7 +79,7 @@ Key behavior:
   - sets `alreadyRedeemed = true` (one-time only).
 - `withdraw(amount)`: transfers `quoteToken` from redeemer to `account`.
 - Valuation functions:
-  - `pendingTokenOutAmount()`: computes expected output from the pending request using the mToken rate selected by `pricingMode` (see "Pricing modes" below) and the **request-snapshot** `tokenOutRate`; returns 0 if request is processed (`status == 1`) or manually cleared.
+  - `pendingTokenOutAmount()`: computes expected output from the pending request using the mToken rate selected by `pricingMode` (see "Pricing modes" below) and the **request-snapshot** `tokenOutRate`, then nets out the request's `feePercent` the same way Midas `RedemptionVault._calcAndValidateRedeem` does; returns 0 if request is processed (`status == 1`) or manually cleared.
   - `claimableTokenOutAmount()`: returns on-chain `quoteToken` balance on the redeemer.
 - `clearCancelledRequest(amount)`:
   - callable by anyone when vault request `status == 2` (cancelled) and not yet manually cleared,
@@ -155,8 +155,9 @@ Pricing modes (`MidasPricingMode`, immutable on the gateway and passed to the re
 
 - `Initial`: pending requests are valued at the mToken rate stored on the request when it was created. No data feed is read.
 - `Live`: pending requests are valued at the current mToken rate from the vault's mToken data feed.
+- In every mode, redemption pending amounts are net of the request's fixed `feePercent` (`gross * feePercent / 10_000`), matching `RedemptionVault._calcAndValidateRedeem`.
 - `Average`: mirrors how Midas approves hybrid requests with `isAvgRate = true`, using the live mToken rate as the average rate. The whole request (instant part plus delayed part) is valued at the live rate, and the value already received for the instant part at the initial rate stored on the request is subtracted:
-  - redemption: `((amountMToken + amountMTokenInstant) * liveRate - amountMTokenInstant * initialMTokenRate) / tokenOutRate`,
+  - redemption: `((amountMToken + amountMTokenInstant) * liveRate - amountMTokenInstant * initialMTokenRate) / tokenOutRate`, then net of `feePercent`,
   - deposit: `(usdAmountWithoutFees + depositedInstantUsdAmount) / liveRate - depositedInstantUsdAmount / initialTokenOutRate`.
   - If the instant part is already worth at least the total, the delayed part is valued at 0 (Midas itself cannot approve such a request on the avg path).
   - For requests without an instant part this is equivalent to `Live`.

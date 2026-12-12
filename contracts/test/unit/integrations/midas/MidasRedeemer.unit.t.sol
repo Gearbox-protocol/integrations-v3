@@ -33,6 +33,7 @@ contract MidasRedemptionVaultMock {
         address sender;
         address tokenOut;
         uint8 status;
+        uint256 feePercent;
         uint256 amountMTokenIn;
         uint256 mTokenRate;
         uint256 tokenOutRate;
@@ -56,6 +57,7 @@ contract MidasRedemptionVaultMock {
             sender: msg.sender,
             tokenOut: tokenOut,
             status: 0,
+            feePercent: 0,
             amountMTokenIn: amountMTokenIn,
             mTokenRate: 1e18,
             tokenOutRate: 1e18,
@@ -79,6 +81,7 @@ contract MidasRedemptionVaultMock {
             sender: recipientRequest,
             tokenOut: tokenOut,
             status: 0,
+            feePercent: 0,
             amountMTokenIn: amountMTokenIn - instantAmount,
             mTokenRate: 1e18,
             tokenOutRate: 1e18,
@@ -96,6 +99,10 @@ contract MidasRedemptionVaultMock {
         _requests[requestId].tokenOutRate = tokenOutRate;
     }
 
+    function setFeePercent(uint256 requestId, uint256 feePercent) external {
+        _requests[requestId].feePercent = feePercent;
+    }
+
     function redeemRequests(uint256 requestId)
         external
         view
@@ -107,7 +114,7 @@ contract MidasRedemptionVaultMock {
             r.sender,
             r.tokenOut,
             r.status,
-            0,
+            r.feePercent,
             r.amountMTokenIn,
             r.mTokenRate,
             r.tokenOutRate,
@@ -347,6 +354,38 @@ contract MidasRedeemerUnitTest is Test {
         dataFeed.setRate(2e18);
 
         assertEq(averageRedeemer.pendingTokenOutAmount(), 160e18, "100 * 2 / 1.25");
+    }
+
+    /// @notice U:[MID-R-7F]: `pendingTokenOutAmount` nets out the request fee percent
+    function test_U_MID_R_07F_pendingTokenOutAmount_applies_fee_percent() public {
+        redeemer.requestRedeem(100e18);
+
+        dataFeed.setRate(2e18);
+        vault.setFeePercent(1, 500); // 5%
+
+        // gross = 100 * 2 / 1 = 200; fee = 200 * 500 / 10000 = 10; net = 190
+        assertEq(redeemer.pendingTokenOutAmount(), 190e18, "Should net out the fee");
+
+        MidasRedeemer redeemer6 = new MidasRedeemer(address(vault), tokenOut6, MidasPricingMode.Live);
+        redeemer6.setAccount(account);
+        redeemer6.requestRedeem(100e18);
+        dataFeed.setRate(2e18);
+        vault.setFeePercent(2, 500);
+        assertEq(redeemer6.pendingTokenOutAmount(), 190e6, "Should net out the fee in native decimals");
+    }
+
+    /// @notice U:[MID-R-7G]: `Average` mode also nets out the request fee percent
+    function test_U_MID_R_07G_pendingTokenOutAmount_average_mode_applies_fee_percent() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeemHybrid(100e18, 2_500, 0);
+
+        vault.setRates(1, 1e18, 1e18);
+        vault.setFeePercent(1, 1_000); // 10%
+        dataFeed.setRate(1.2e18);
+
+        // gross delayed = 95; fee = 9.5; net = 85.5
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 85.5e18, "Should net out the fee in Average mode");
     }
 
     /// @notice U:[MID-R-2A]: `isHybrid` is set only by hybrid requests

@@ -145,10 +145,12 @@ contract MidasRedeemer {
     ///      mToken data feed rate. In `Average` mode, applies the live rate to the whole request (instant and delayed
     ///      parts) and subtracts the value of the instant part at the initial rate, same as Midas does when approving
     ///      a request with `isAvgRate = true`; returns 0 if the instant part is already worth more than the total.
+    /// @dev Always nets out the request's `feePercent` the same way `RedemptionVault._calcAndValidateRedeem` does.
     function pendingTokenOutAmount() external view returns (uint256) {
         (
             ,,
-            RedemptionStatus status,,
+            RedemptionStatus status,
+            uint256 feePercent,
             uint256 amountMToken,
             uint256 mTokenRate,
             uint256 tokenOutRate,
@@ -158,14 +160,15 @@ contract MidasRedeemer {
         if (status != RedemptionStatus.PENDING) return 0;
 
         if (pricingMode == MidasPricingMode.Average) {
-            return _calculateAveragePendingAmount(amountMToken, amountMTokenInstant, mTokenRate, tokenOutRate);
+            return
+                _calculateAveragePendingAmount(amountMToken, amountMTokenInstant, mTokenRate, tokenOutRate, feePercent);
         }
 
         if (mTokenDataFeed != address(0)) {
             mTokenRate = IMidasDataFeed(mTokenDataFeed).getDataInBase18();
         }
 
-        return _calculateTokenOutAmount(amountMToken, mTokenRate, tokenOutRate);
+        return _calculateTokenOutAmount(amountMToken, mTokenRate, tokenOutRate, feePercent);
     }
 
     /// @notice Returns the amount of quote token that can be claimed
@@ -174,29 +177,38 @@ contract MidasRedeemer {
         return IERC20(quoteToken).balanceOf(address(this));
     }
 
-    /// @dev Converts an mToken amount into quote token at the given rates
+    /// @dev Converts an mToken amount into quote token at the given rates, net of the request fee
+    /// @param amountMTokenIn Amount of mToken to convert
+    /// @param mTokenRate mToken rate used for the conversion
+    /// @param tokenOutRate Quote token rate used for the conversion
+    /// @param feePercent Fee percent stored on the request (basis points, same as Midas `ONE_HUNDRED_PERCENT`)
     /// @return Amount of quote token in its native decimals (Midas quotes everything in 18)
-    function _calculateTokenOutAmount(uint256 amountMTokenIn, uint256 mTokenRate, uint256 tokenOutRate)
-        internal
-        view
-        returns (uint256)
-    {
+    /// @dev Mirrors `RedemptionVault._calcAndValidateRedeem`: gross amount is `(mToken * mTokenRate) / tokenOutRate`,
+    ///      fee is `gross * feePercent / 10_000`, and the returned amount is `(gross - fee)` converted to the quote
+    ///      token's decimals
+    function _calculateTokenOutAmount(
+        uint256 amountMTokenIn,
+        uint256 mTokenRate,
+        uint256 tokenOutRate,
+        uint256 feePercent
+    ) internal view returns (uint256) {
         uint256 amount1e18 = (amountMTokenIn * mTokenRate) / tokenOutRate;
-
-        return MidasDecimals.fromE18(quoteToken, amount1e18);
+        return MidasDecimals.fromE18(quoteToken, _applyFee(amount1e18, feePercent));
     }
 
-    /// @dev Calculates the value of the delayed part of a request in `Average` pricing mode
+    /// @dev Calculates the value of the delayed part of a request in `Average` pricing mode, net of the request fee
     /// @param amountMToken Amount of mToken in the delayed part of the request
     /// @param amountMTokenInstant Amount of mToken that was redeemed instantly
     /// @param initialMTokenRate mToken rate stored on the request
     /// @param tokenOutRate Quote token rate stored on the request
+    /// @param feePercent Fee percent stored on the request (basis points)
     /// @return Amount of quote token in its native decimals, or 0 if the instant part is worth at least the total
     function _calculateAveragePendingAmount(
         uint256 amountMToken,
         uint256 amountMTokenInstant,
         uint256 initialMTokenRate,
-        uint256 tokenOutRate
+        uint256 tokenOutRate,
+        uint256 feePercent
     ) internal view returns (uint256) {
         uint256 liveRate = IMidasDataFeed(mTokenDataFeed).getDataInBase18();
 
@@ -205,7 +217,19 @@ contract MidasRedeemer {
 
         if (targetTotalValue <= instantPartValue) return 0;
 
-        return MidasDecimals.fromE18(quoteToken, ((targetTotalValue - instantPartValue) * 1e18) / tokenOutRate);
+        uint256 amount1e18 = ((targetTotalValue - instantPartValue) * 1e18) / tokenOutRate;
+        return MidasDecimals.fromE18(quoteToken, _applyFee(amount1e18, feePercent));
+    }
+
+    /// @dev Applies the Midas redemption fee to a gross quote-token amount quoted in 18 decimals
+    /// @param amount1e18 Gross amount of quote token in 18 decimals
+    /// @param feePercent Fee percent stored on the request (basis points)
+    /// @return Net amount of quote token in 18 decimals
+    function _applyFee(uint256 amount1e18, uint256 feePercent) internal pure returns (uint256) {
+        uint256 fee1e18 = (amount1e18 * feePercent) / 10_000;
+        if (fee1e18 >= amount1e18) return 0;
+
+        return amount1e18 - fee1e18;
     }
 
     /// @dev Returns any mToken left here to the account. A redeemer may have leftover mToken if Midas does not

@@ -121,6 +121,7 @@ interface IMidasRedemptionGateway is IVersion, ICAChecker, IRedemptionLogging {
     /// @dev Pending amounts are valued according to the gateway's pricing mode: the initial `mTokenRate` stored on
     ///      the redemption request in `Initial`, the live mToken data feed rate in `Live`, and the live rate applied
     ///      to the whole request net of the instant part in `Average`.
+    ///      In every mode the request's fixed `feePercent` is netted out, matching Midas redemption payouts.
     /// @dev In `Average` pricing mode, pending amounts of hybrid redeemers are excluded (valued as zero for collateral);
     ///      claimable amounts are still counted. In other modes, and for non-hybrid redeemers, pending amounts are
     ///      included as usual.
