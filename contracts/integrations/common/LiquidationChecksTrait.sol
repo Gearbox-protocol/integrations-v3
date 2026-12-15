@@ -27,12 +27,16 @@ abstract contract LiquidationChecksTrait {
     /// @notice Thrown when the facade is paused and the real liquidator is not an emergency liquidator
     error CallerNotEmergencyLiquidatorException();
 
+    /// @notice Thrown when there are more than one on-demand price updates in the call set
+    error MultiplePriceUpdatesException();
+
     /// @dev Cuts out price updates from the MultiCall to avoid re-applying them during the multicall
     function _cutOnDemandPriceUpdates(address creditFacade, MultiCall[] calldata calls)
         internal
         pure
         returns (MultiCall[] memory, PriceUpdate[] memory priceUpdates)
     {
+        _checkForMultiplePriceUpdates(creditFacade, calls);
         if (
             calls.length != 0 && calls[0].target == creditFacade
                 && bytes4(calls[0].callData) == ICreditFacadeV3Multicall.onDemandPriceUpdates.selector
@@ -46,6 +50,21 @@ abstract contract LiquidationChecksTrait {
             return (remainingCalls, priceUpdates);
         } else {
             return (calls, new PriceUpdate[](0));
+        }
+    }
+
+    /// @dev Reverts if there are more than one on-demand price updates in a multicall
+    /// @dev CreditFacadeV3 enforces that onDemandPriceUpdates is always the first call in the array.
+    ///      Hence, we only need to check calls 0 and 1 before cutting a price update at call 0,
+    ///      to ensure there's no more than one
+    function _checkForMultiplePriceUpdates(address creditFacade, MultiCall[] calldata calls) internal pure {
+        if (
+            calls.length > 1 && calls[0].target == creditFacade
+                && bytes4(calls[0].callData) == ICreditFacadeV3Multicall.onDemandPriceUpdates.selector
+                && calls[1].target == creditFacade
+                && bytes4(calls[1].callData) == ICreditFacadeV3Multicall.onDemandPriceUpdates.selector
+        ) {
+            revert MultiplePriceUpdatesException();
         }
     }
 

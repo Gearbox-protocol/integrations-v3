@@ -180,6 +180,12 @@ contract MidasDepositor {
         return (usdAmountWithoutFees * 1e18) / mTokenRate;
     }
 
+    /// @notice Returns the status of the pending deposit request
+    function requestStatus() external view returns (DepositStatus) {
+        (,, DepositStatus status,,,,,,) = IMidasDepositVault(midasDepositVault).mintRequests(requestId);
+        return status;
+    }
+
     /// @notice Returns the amount of mToken that can be claimed
     /// @dev Simply the balance: Midas settles by minting mToken here, with no callback to hook into
     function claimableTokenOutAmount() external view returns (uint256) {

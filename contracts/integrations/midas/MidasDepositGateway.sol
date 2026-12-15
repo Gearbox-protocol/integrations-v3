@@ -18,7 +18,7 @@ import {ReentrancyGuardTrait} from "@gearbox-protocol/core-v3/contracts/traits/R
 import {CACheckerTrait} from "../common/CACheckerTrait.sol";
 import {RedemptionLoggingTrait} from "../common/RedemptionLoggingTrait.sol";
 import {ICAChecker} from "../common/interfaces/ICAChecker.sol";
-import {IMidasDepositVault} from "./interfaces/external/IMidasDepositVault.sol";
+import {IMidasDepositVault, DepositStatus} from "./interfaces/external/IMidasDepositVault.sol";
 import {IMidasAccessControl, STANDARD_GREENLISTED_ROLE} from "./interfaces/external/IMidasAccessControl.sol";
 import {IMidasDepositGateway, MAX_PENDING_DEPOSITORS_PER_ACCOUNT} from "./interfaces/IMidasDepositGateway.sol";
 import {MidasMode, MidasPricingMode} from "./interfaces/IMidasRedemptionGateway.sol";
@@ -196,7 +196,7 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
                 remainder -= claimable;
             }
 
-            if (depositor.pendingTokenOutAmount() == 0) {
+            if (depositor.requestStatus() != DepositStatus.PENDING) {
                 accountToPendingDepositors[msg.sender].remove(address(depositor));
             }
         }
@@ -217,7 +217,7 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
         MidasDepositor(depositor).withdraw(amount);
 
         if (
-            MidasDepositor(depositor).pendingTokenOutAmount() == 0
+            MidasDepositor(depositor).requestStatus() != DepositStatus.PENDING
                 && MidasDepositor(depositor).claimableTokenOutAmount() == 0
         ) {
             accountToPendingDepositors[msg.sender].remove(depositor);
@@ -233,11 +233,14 @@ contract MidasDepositGateway is ReentrancyGuardTrait, CACheckerTrait, Redemption
     ///      depends on the instant part already minted to the original account
     /// @dev Transfers to self and to the zero address are rejected: both would drop the depositor from the pending
     ///      set with no way back, silently removing the position from collateral valuation
+    /// @dev Transfers of rejected depositors are not allowed, since they are worth zero, but can later possibly receive
+    ///      compensation - if they are transferable, it can be stolen by the liquidator.
     function transferDepositor(address depositor, address newAccount) external nonReentrant onlyEligibleAccount {
         if (
             newAccount == msg.sender || newAccount == address(0)
                 || !accountToPendingDepositors[msg.sender].contains(depositor)
                 || (pricingMode == MidasPricingMode.Average && MidasDepositor(depositor).isHybrid())
+                || MidasDepositor(depositor).requestStatus() == DepositStatus.REJECTED
                 || !IMidasTransferMaster(transferMaster).isTransferAllowed(msg.sender)
         ) {
             revert DepositorTransferNotAllowedException();

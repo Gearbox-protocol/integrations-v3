@@ -206,6 +206,48 @@ contract LiquidationChecksTraitUnitTest is Test {
         assertEq(remaining.length, 0, "Incorrect remaining length");
     }
 
+    /// @notice U:[LCT-2C]: `_cutOnDemandPriceUpdates` reverts on multiple leading `onDemandPriceUpdates`
+    function test_U_LCT_02C_cutOnDemandPriceUpdates_reverts_on_multiple_updates() public {
+        PriceUpdate[] memory updates = new PriceUpdate[](1);
+        updates[0] = PriceUpdate({priceFeed: makeAddr("PF"), data: hex"01"});
+
+        MultiCall[] memory calls = new MultiCall[](2);
+        calls[0] = MultiCall({
+            target: creditFacade,
+            callData: abi.encodeCall(ICreditFacadeV3Multicall.onDemandPriceUpdates, (updates))
+        });
+        calls[1] = MultiCall({
+            target: creditFacade,
+            callData: abi.encodeCall(ICreditFacadeV3Multicall.onDemandPriceUpdates, (updates))
+        });
+
+        vm.expectRevert(LiquidationChecksTrait.MultiplePriceUpdatesException.selector);
+        harness.cutOnDemandPriceUpdates(creditFacade, calls);
+    }
+
+    /// @notice U:[LCT-2D]: `_cutOnDemandPriceUpdates` allows a second `onDemandPriceUpdates` with a non-facade target
+    function test_U_LCT_02D_cutOnDemandPriceUpdates_allows_second_updates_wrong_target() public {
+        PriceUpdate[] memory expectedUpdates = new PriceUpdate[](1);
+        expectedUpdates[0] = PriceUpdate({priceFeed: makeAddr("PF"), data: hex"01"});
+
+        MultiCall[] memory calls = new MultiCall[](2);
+        calls[0] = MultiCall({
+            target: creditFacade,
+            callData: abi.encodeCall(ICreditFacadeV3Multicall.onDemandPriceUpdates, (expectedUpdates))
+        });
+        calls[1] = MultiCall({
+            target: makeAddr("NOT_FACADE"),
+            callData: abi.encodeCall(ICreditFacadeV3Multicall.onDemandPriceUpdates, (expectedUpdates))
+        });
+
+        (MultiCall[] memory remaining, PriceUpdate[] memory updates) =
+            harness.cutOnDemandPriceUpdates(creditFacade, calls);
+
+        assertEq(updates.length, 1, "Incorrect updates length");
+        assertEq(remaining.length, 1, "Incorrect remaining length");
+        assertEq(remaining[0].target, calls[1].target, "Incorrect remaining target");
+    }
+
     // ------------------ //
     // apply price updates //
     // ------------------ //

@@ -18,7 +18,7 @@ import {ReentrancyGuardTrait} from "@gearbox-protocol/core-v3/contracts/traits/R
 import {CACheckerTrait} from "../common/CACheckerTrait.sol";
 import {RedemptionLoggingTrait} from "../common/RedemptionLoggingTrait.sol";
 import {ICAChecker} from "../common/interfaces/ICAChecker.sol";
-import {IMidasRedemptionVault} from "./interfaces/external/IMidasRedemptionVault.sol";
+import {IMidasRedemptionVault, RedemptionStatus} from "./interfaces/external/IMidasRedemptionVault.sol";
 import {IMidasAccessControl, STANDARD_GREENLISTED_ROLE} from "./interfaces/external/IMidasAccessControl.sol";
 import {
     IMidasRedemptionGateway,
@@ -195,7 +195,7 @@ contract MidasRedemptionGateway is
                 remainder -= claimable;
             }
 
-            if (redeemer.pendingTokenOutAmount() == 0) {
+            if (redeemer.requestStatus() != RedemptionStatus.PENDING) {
                 accountToPendingRedeemers[msg.sender].remove(address(redeemer));
             }
         }
@@ -216,7 +216,7 @@ contract MidasRedemptionGateway is
         MidasRedeemer(redeemer).withdraw(amount);
 
         if (
-            MidasRedeemer(redeemer).pendingTokenOutAmount() == 0
+            MidasRedeemer(redeemer).requestStatus() != RedemptionStatus.PENDING
                 && MidasRedeemer(redeemer).claimableTokenOutAmount() == 0
         ) {
             accountToPendingRedeemers[msg.sender].remove(redeemer);
@@ -232,11 +232,14 @@ contract MidasRedemptionGateway is
     ///      depends on the instant part already paid out to the original account
     /// @dev Transfers to self and to the zero address are rejected: both would drop the redeemer from the pending
     ///      set with no way back, silently removing the position from collateral valuation
+    /// @dev Transfers of rejected redeemers are not allowed, since they are worth zero, but can later possibly receive
+    ///      compensation - if they are transferable, it can be stolen by the liquidator.
     function transferRedeemer(address redeemer, address newAccount) external nonReentrant onlyEligibleAccount {
         if (
             newAccount == msg.sender || newAccount == address(0)
                 || !accountToPendingRedeemers[msg.sender].contains(redeemer)
                 || (pricingMode == MidasPricingMode.Average && MidasRedeemer(redeemer).isHybrid())
+                || MidasRedeemer(redeemer).requestStatus() == RedemptionStatus.REJECTED
                 || !IMidasTransferMaster(transferMaster).isTransferAllowed(msg.sender)
         ) {
             revert RedeemerTransferNotAllowedException();

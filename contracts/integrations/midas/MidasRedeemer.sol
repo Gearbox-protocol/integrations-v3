@@ -171,6 +171,12 @@ contract MidasRedeemer {
         return _calculateTokenOutAmount(amountMToken, mTokenRate, tokenOutRate, feePercent);
     }
 
+    /// @notice Returns the status of the pending redemption request
+    function requestStatus() external view returns (RedemptionStatus) {
+        (,, RedemptionStatus status,,,,,,,) = IMidasRedemptionVault(midasRedemptionVault).redeemRequests(requestId);
+        return status;
+    }
+
     /// @notice Returns the amount of quote token that can be claimed
     /// @dev Simply the balance: Midas settles by transferring the output token here, with no callback to hook into
     function claimableTokenOutAmount() external view returns (uint256) {

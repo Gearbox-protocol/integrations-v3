@@ -17,6 +17,7 @@ import {
     MidasMode,
     MidasPricingMode
 } from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
+import {RedemptionStatus} from "../../../../integrations/midas/interfaces/external/IMidasRedemptionVault.sol";
 import {ICAChecker} from "../../../../integrations/common/interfaces/ICAChecker.sol";
 import {STANDARD_GREENLISTED_ROLE} from "../../../../integrations/midas/interfaces/external/IMidasAccessControl.sol";
 import {RedemptionLogger} from "../../../../integrations/common/RedemptionLogger.sol";
@@ -28,8 +29,14 @@ import {IVersion} from "@gearbox-protocol/core-v3/contracts/interfaces/base/IVer
 import {IAddressProvider} from "@gearbox-protocol/core-v3/contracts/interfaces/base/IAddressProvider.sol";
 
 contract MidasDataFeedMock {
-    function getDataInBase18() external pure returns (uint256) {
-        return 1e18;
+    uint256 internal _rate = 1e18;
+
+    function setRate(uint256 newRate) external {
+        _rate = newRate;
+    }
+
+    function getDataInBase18() external view returns (uint256) {
+        return _rate;
     }
 }
 
@@ -671,6 +678,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
     }
 
     /// @notice U:[MID-G-9]: `withdraw` pulls funds from fulfilled redeemers
+    /// @dev Eviction is driven by Midas status leaving PENDING, not by a zero pending amount
     function test_U_MID_G_09_withdraw_works() public {
         uint256 amountMToken = 100e18;
         deal(mToken, address(account), amountMToken);
@@ -683,13 +691,13 @@ contract MidasRedemptionGatewayUnitTest is Test {
 
         // Simulate the request being fulfilled: output tokens land on the redeemer and the request is processed.
         deal(quoteToken, redeemer, 99e18);
-        redemptionVault.setStatus(1, 1);
+        redemptionVault.setStatus(MidasRedeemer(redeemer).requestId(), uint8(RedemptionStatus.APPROVED));
 
         vm.prank(address(account));
         gateway.withdraw(99e18);
 
         assertEq(IERC20(quoteToken).balanceOf(address(account)), 99e18, "Account did not receive quote token");
-        assertEq(gateway.pendingRedeemers(address(account)).length, 0, "Redeemer not removed from pending list");
+        assertEq(gateway.pendingRedeemers(address(account)).length, 0, "Approved redeemer should be removed after drain");
     }
 
     /// @notice U:[MID-G-9A]: `withdraw` drains redeemers in order and stops on the one that covers the remainder
@@ -710,7 +718,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
         // First request is fulfilled and its redeemer holds less than the withdrawn amount,
         // second one is still pending with more than the remainder.
         deal(quoteToken, redeemers[0], 40e18);
-        redemptionVault.setStatus(1, 1);
+        redemptionVault.setStatus(MidasRedeemer(redeemers[0]).requestId(), uint8(RedemptionStatus.APPROVED));
         deal(quoteToken, redeemers[1], 60e18);
 
         vm.prank(address(account));
@@ -736,11 +744,56 @@ contract MidasRedemptionGatewayUnitTest is Test {
 
         address redeemer = gateway.pendingRedeemers(address(account))[0];
         deal(quoteToken, redeemer, 50e18);
-        redemptionVault.setStatus(1, 1);
+        redemptionVault.setStatus(MidasRedeemer(redeemer).requestId(), uint8(RedemptionStatus.APPROVED));
 
         vm.prank(address(account));
         vm.expectRevert(IMidasRedemptionGateway.InsufficientBalanceException.selector);
         gateway.withdraw(99e18);
+    }
+
+    /// @notice U:[MID-G-9B]: Rejected redeemers are evicted on `withdrawFromRedeemer` once claimable is zero
+    function test_U_MID_G_09B_withdrawFromRedeemer_removes_rejected_redeemer() public {
+        uint256 amountMToken = 100e18;
+        deal(mToken, address(account), amountMToken);
+        account.approveToken(mToken, address(gateway), amountMToken);
+
+        vm.prank(address(account));
+        gateway.requestRedeem(amountMToken, "");
+
+        address redeemer = gateway.pendingRedeemers(address(account))[0];
+        redemptionVault.setStatus(MidasRedeemer(redeemer).requestId(), uint8(RedemptionStatus.REJECTED));
+
+        vm.prank(address(account));
+        gateway.withdrawFromRedeemer(redeemer, 0);
+
+        assertEq(gateway.pendingRedeemers(address(account)).length, 0, "Rejected redeemer should be removed");
+    }
+
+    /// @notice U:[MID-G-9C]: Zero pending amount alone does not evict a still-PENDING redeemer
+    function test_U_MID_G_09C_withdrawFromRedeemer_keeps_pending_when_status_pending() public {
+        MidasRedemptionGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        deal(mToken, address(account), 100e18);
+        account.approveToken(mToken, address(g), 100e18);
+
+        vm.prank(address(account));
+        g.requestRedeem(100e18, "");
+
+        address redeemer = g.pendingRedeemers(address(account))[0];
+        // Live rate of 0 makes Average pending amount 0 while Midas status stays PENDING
+        dataFeed.setRate(0);
+        assertEq(MidasRedeemer(redeemer).pendingTokenOutAmount(), 0, "Pending amount should be zero");
+        assertEq(
+            uint8(MidasRedeemer(redeemer).requestStatus()),
+            uint8(RedemptionStatus.PENDING),
+            "Status should stay PENDING"
+        );
+
+        vm.prank(address(account));
+        g.withdrawFromRedeemer(redeemer, 0);
+
+        assertEq(
+            g.pendingRedeemers(address(account)).length, 1, "PENDING redeemer must stay despite zero pending amount"
+        );
     }
 
     /// @notice U:[MID-G-11]: `transferRedeemer` reassigns ownership when allowed
@@ -828,6 +881,26 @@ contract MidasRedemptionGatewayUnitTest is Test {
 
             assertEq(MidasRedeemer(redeemer).account(), newAccount, "Redeemer account not updated");
         }
+    }
+
+    /// @notice U:[MID-G-11D]: Rejected redeemers cannot be transferred
+    function test_U_MID_G_11D_transferRedeemer_reverts_for_rejected() public {
+        uint256 amountMToken = 100e18;
+        deal(mToken, address(account), amountMToken);
+        account.approveToken(mToken, address(gateway), amountMToken);
+
+        vm.prank(address(account));
+        gateway.requestRedeem(amountMToken, "");
+
+        address redeemer = gateway.pendingRedeemers(address(account))[0];
+        redemptionVault.setStatus(MidasRedeemer(redeemer).requestId(), uint8(RedemptionStatus.REJECTED));
+        _setTransferAllowedFor(address(account));
+
+        vm.prank(address(account));
+        vm.expectRevert(IMidasRedemptionGateway.RedeemerTransferNotAllowedException.selector);
+        gateway.transferRedeemer(redeemer, newAccount);
+
+        assertEq(gateway.pendingRedeemers(address(account)).length, 1, "Redeemer should stay with the account");
     }
 
     /// @notice U:[MID-G-12]: `transferRedeemer` reverts when transfer not allowed
@@ -1154,7 +1227,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
         );
 
         deal(quoteToken, redeemer, 50e18);
-        redemptionVault.setStatus(1, 1);
+        redemptionVault.setStatus(MidasRedeemer(redeemer).requestId(), uint8(RedemptionStatus.APPROVED));
         vm.prank(address(account));
         controlledGateway.withdraw(50e18);
 
@@ -1165,6 +1238,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
     }
 
     /// @notice U:[MID-G-30]: `withdrawFromRedeemer` can sweep stranded mToken with a zero quote amount
+    /// @dev Still-PENDING redeemers stay in the pending set after a zero-amount sweep
     function test_U_MID_G_30_withdrawFromRedeemer_sweeps_stranded_mToken() public {
         uint256 amountMToken = 100e18;
         deal(mToken, address(account), amountMToken);
@@ -1182,6 +1256,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
 
         assertEq(IERC20(mToken).balanceOf(address(account)), stranded, "Account did not receive stranded mToken");
         assertEq(IERC20(mToken).balanceOf(redeemer), 0, "Redeemer should not retain stranded mToken");
+        assertEq(gateway.pendingRedeemers(address(account)).length, 1, "PENDING redeemer should stay pending");
     }
 
     function _deployAccessControlledGateway(MidasMode mode_)

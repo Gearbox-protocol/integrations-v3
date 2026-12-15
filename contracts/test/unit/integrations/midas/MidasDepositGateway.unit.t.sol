@@ -12,6 +12,7 @@ import {MidasLiquidator} from "../../../../integrations/midas/MidasLiquidator.so
 import {MidasDepositor} from "../../../../integrations/midas/MidasDepositor.sol";
 import {MidasDepositVaultPhantomToken} from "../../../../integrations/midas/MidasDepositVaultPhantomToken.sol";
 import {IMidasDepositGateway} from "../../../../integrations/midas/interfaces/IMidasDepositGateway.sol";
+import {DepositStatus} from "../../../../integrations/midas/interfaces/external/IMidasDepositVault.sol";
 import {MidasMode, MidasPricingMode} from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
 import {RedemptionLogger} from "../../../../integrations/common/RedemptionLogger.sol";
 import {
@@ -22,8 +23,14 @@ import {IVersion} from "@gearbox-protocol/core-v3/contracts/interfaces/base/IVer
 import {IAddressProvider} from "@gearbox-protocol/core-v3/contracts/interfaces/base/IAddressProvider.sol";
 
 contract MidasDataFeedMock {
-    function getDataInBase18() external pure returns (uint256) {
-        return 1e18;
+    uint256 internal _rate = 1e18;
+
+    function setRate(uint256 newRate) external {
+        _rate = newRate;
+    }
+
+    function getDataInBase18() external view returns (uint256) {
+        return _rate;
     }
 }
 
@@ -198,6 +205,7 @@ contract MidasDepositGatewayUnitTest is Test {
     address transferMaster;
     RedemptionLogger redemptionLogger;
     RedemptionLoggerAddressProviderMock addressProvider;
+    MidasDataFeedMock dataFeed;
 
     address mToken;
     address tokenIn;
@@ -221,7 +229,8 @@ contract MidasDepositGatewayUnitTest is Test {
         CreditManagerMock(creditManager).setBorrower(creditAccount, borrower);
         contractsRegister.setCreditManager(creditManager, true);
 
-        depositVault = new MidasDepositVaultMockForGateway(mToken, address(new MidasDataFeedMock()));
+        dataFeed = new MidasDataFeedMock();
+        depositVault = new MidasDepositVaultMockForGateway(mToken, address(dataFeed));
         redemptionLogger = new RedemptionLogger(address(this));
         addressProvider = new RedemptionLoggerAddressProviderMock(address(redemptionLogger));
 
@@ -448,6 +457,7 @@ contract MidasDepositGatewayUnitTest is Test {
     }
 
     /// @notice U:[MID-DG-4]: `withdraw` drains claimable mToken from depositors
+    /// @dev Partial drain of an approved depositor keeps it pending while claimable remains
     function test_U_MID_DG_04_withdraw_works() public {
         deal(tokenIn, creditAccount, 100e18);
         CreditAccountMock(creditAccount).approveToken(tokenIn, address(gateway), type(uint256).max);
@@ -457,13 +467,72 @@ contract MidasDepositGatewayUnitTest is Test {
 
         address depositor = gateway.pendingDepositors(creditAccount)[0];
         deal(mToken, depositor, 80e18);
-        depositVault.setStatus(1, 1); // APPROVED → pending amount drops to 0
+        depositVault.setStatus(MidasDepositor(depositor).requestId(), uint8(DepositStatus.APPROVED));
 
         vm.prank(creditAccount);
         gateway.withdraw(50e18);
 
         assertEq(IERC20(mToken).balanceOf(creditAccount), 50e18, "CA did not receive mToken");
         assertEq(IERC20(mToken).balanceOf(depositor), 30e18, "Depositor leftover incorrect");
+        assertEq(gateway.pendingDepositors(creditAccount).length, 1, "Partially drained approved depositor stays pending");
+    }
+
+    /// @notice U:[MID-DG-4A]: Fully drained approved depositors are removed from the pending set
+    function test_U_MID_DG_04A_withdraw_removes_approved_depositor_when_fully_drained() public {
+        deal(tokenIn, creditAccount, 100e18);
+        CreditAccountMock(creditAccount).approveToken(tokenIn, address(gateway), type(uint256).max);
+
+        vm.prank(creditAccount);
+        gateway.requestDeposit(100e18, "");
+
+        address depositor = gateway.pendingDepositors(creditAccount)[0];
+        deal(mToken, depositor, 50e18);
+        depositVault.setStatus(MidasDepositor(depositor).requestId(), uint8(DepositStatus.APPROVED));
+
+        vm.prank(creditAccount);
+        gateway.withdraw(50e18);
+
+        assertEq(gateway.pendingDepositors(creditAccount).length, 0, "Approved depositor should be removed after drain");
+    }
+
+    /// @notice U:[MID-DG-4B]: Rejected depositors are evicted on `withdrawFromDepositor` once claimable is zero
+    function test_U_MID_DG_04B_withdrawFromDepositor_removes_rejected_depositor() public {
+        deal(tokenIn, creditAccount, 100e18);
+        CreditAccountMock(creditAccount).approveToken(tokenIn, address(gateway), type(uint256).max);
+
+        vm.prank(creditAccount);
+        gateway.requestDeposit(100e18, "");
+
+        address depositor = gateway.pendingDepositors(creditAccount)[0];
+        depositVault.setStatus(MidasDepositor(depositor).requestId(), uint8(DepositStatus.REJECTED));
+
+        vm.prank(creditAccount);
+        gateway.withdrawFromDepositor(depositor, 0);
+
+        assertEq(gateway.pendingDepositors(creditAccount).length, 0, "Rejected depositor should be removed");
+    }
+
+    /// @notice U:[MID-DG-4C]: Zero pending amount alone does not evict a still-PENDING depositor
+    function test_U_MID_DG_04C_withdrawFromDepositor_keeps_pending_when_status_pending() public {
+        MidasDepositGateway g = _deployGatewayWithPricingMode(MidasPricingMode.Average);
+        deal(tokenIn, creditAccount, 100e18);
+        CreditAccountMock(creditAccount).approveToken(tokenIn, address(g), type(uint256).max);
+
+        vm.prank(creditAccount);
+        g.requestDeposit(100e18, "");
+
+        address depositor = g.pendingDepositors(creditAccount)[0];
+        // Live rate of 0 makes Average pending amount 0 while Midas status stays PENDING
+        dataFeed.setRate(0);
+        assertEq(MidasDepositor(depositor).pendingTokenOutAmount(), 0, "Pending amount should be zero");
+        assertEq(
+            uint8(MidasDepositor(depositor).requestStatus()), uint8(DepositStatus.PENDING), "Status should stay PENDING"
+        );
+
+        vm.prank(creditAccount);
+        g.withdrawFromDepositor(depositor, 0);
+
+        assertEq(g.pendingDepositors(creditAccount).length, 1, "PENDING depositor must stay despite zero pending amount");
     }
 
     /// @notice U:[MID-DG-5]: `transferDepositor` works when unlocked by the gateway-deployed liquidator
@@ -555,6 +624,29 @@ contract MidasDepositGatewayUnitTest is Test {
 
             assertEq(MidasDepositor(depositor).account(), newAccount, "Depositor account not updated");
         }
+    }
+
+    /// @notice U:[MID-DG-5D]: Rejected depositors cannot be transferred
+    function test_U_MID_DG_05D_transferDepositor_reverts_for_rejected() public {
+        deal(tokenIn, creditAccount, 100e18);
+        CreditAccountMock(creditAccount).approveToken(tokenIn, address(gateway), type(uint256).max);
+
+        vm.prank(creditAccount);
+        gateway.requestDeposit(100e18, "");
+
+        address depositor = gateway.pendingDepositors(creditAccount)[0];
+        depositVault.setStatus(MidasDepositor(depositor).requestId(), uint8(DepositStatus.REJECTED));
+
+        address newAccount = _newAccount();
+        vm.store(
+            transferMaster, bytes32(uint256(0)), bytes32(uint256(uint8(1)) | (uint256(uint160(creditAccount)) << 8))
+        );
+
+        vm.prank(creditAccount);
+        vm.expectRevert(IMidasDepositGateway.DepositorTransferNotAllowedException.selector);
+        gateway.transferDepositor(depositor, newAccount);
+
+        assertEq(gateway.pendingDepositors(creditAccount).length, 1, "Depositor should stay with the account");
     }
 
     /// @notice U:[MID-DG-6]: Non-eligible callers cannot request deposits
