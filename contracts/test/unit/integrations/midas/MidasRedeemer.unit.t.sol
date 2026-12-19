@@ -9,6 +9,7 @@ import {ERC20Mock} from "@gearbox-protocol/core-v3/contracts/test/mocks/token/ER
 
 import {MidasRedeemer} from "../../../../integrations/midas/MidasRedeemer.sol";
 import {RedemptionStatus} from "../../../../integrations/midas/interfaces/external/IMidasRedemptionVault.sol";
+import {MidasPricingMode} from "../../../../integrations/midas/interfaces/IMidasRedemptionGateway.sol";
 
 contract MidasDataFeedMock {
     uint256 internal _rate;
@@ -32,9 +33,11 @@ contract MidasRedemptionVaultMock {
         address sender;
         address tokenOut;
         uint8 status;
+        uint256 feePercent;
         uint256 amountMTokenIn;
         uint256 mTokenRate;
         uint256 tokenOutRate;
+        uint256 amountMTokenInstant;
     }
 
     address public immutable mToken;
@@ -54,11 +57,37 @@ contract MidasRedemptionVaultMock {
             sender: msg.sender,
             tokenOut: tokenOut,
             status: 0,
+            feePercent: 0,
             amountMTokenIn: amountMTokenIn,
             mTokenRate: 1e18,
-            tokenOutRate: 1e18
+            tokenOutRate: 1e18,
+            amountMTokenInstant: 0
         });
         return currentRequestId;
+    }
+
+    function redeemRequest(
+        address tokenOut,
+        uint256 amountMTokenIn,
+        address recipientRequest,
+        uint256 instantShare,
+        uint256,
+        address
+    ) external returns (uint256, uint256) {
+        uint256 instantAmount = (amountMTokenIn * instantShare) / 10_000;
+
+        currentRequestId++;
+        _requests[currentRequestId] = Request({
+            sender: recipientRequest,
+            tokenOut: tokenOut,
+            status: 0,
+            feePercent: 0,
+            amountMTokenIn: amountMTokenIn - instantAmount,
+            mTokenRate: 1e18,
+            tokenOutRate: 1e18,
+            amountMTokenInstant: instantAmount
+        });
+        return (currentRequestId, 0);
     }
 
     function setStatus(uint256 requestId, uint8 status) external {
@@ -70,13 +99,29 @@ contract MidasRedemptionVaultMock {
         _requests[requestId].tokenOutRate = tokenOutRate;
     }
 
+    function setFeePercent(uint256 requestId, uint256 feePercent) external {
+        _requests[requestId].feePercent = feePercent;
+    }
+
     function redeemRequests(uint256 requestId)
         external
         view
-        returns (address, address, uint8, uint256, uint256, uint256)
+        returns (address, address, uint8, uint256, uint256, uint256, uint256, uint256, uint256, uint256)
     {
         Request memory r = _requests[requestId];
-        return (r.sender, r.tokenOut, r.status, r.amountMTokenIn, r.mTokenRate, r.tokenOutRate);
+        // Match Midas V2 Request order: feePercent sits between status and amountMToken.
+        return (
+            r.sender,
+            r.tokenOut,
+            r.status,
+            r.feePercent,
+            r.amountMTokenIn,
+            r.mTokenRate,
+            r.tokenOutRate,
+            r.amountMTokenInstant,
+            0,
+            0
+        );
     }
 }
 
@@ -136,7 +181,7 @@ contract MidasRedeemerUnitTest is Test {
         vault = new MidasRedemptionVaultMock(mToken, address(dataFeed));
 
         // gateway == address(this), since the redeemer records its deployer as the gateway
-        redeemer = new MidasRedeemer(address(vault), tokenOut18, true);
+        redeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Live);
         redeemer.setAccount(account);
     }
 
@@ -150,7 +195,10 @@ contract MidasRedeemerUnitTest is Test {
         assertEq(redeemer.account(), account, "Incorrect account");
         assertFalse(redeemer.alreadyRequested(), "Should not have requested yet");
 
-        MidasRedeemer initialRateRedeemer = new MidasRedeemer(address(vault), tokenOut18, false);
+        assertEq(uint8(redeemer.pricingMode()), uint8(MidasPricingMode.Live), "Incorrect pricing mode");
+
+        MidasRedeemer initialRateRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Initial);
+        assertEq(uint8(initialRateRedeemer.pricingMode()), uint8(MidasPricingMode.Initial), "Incorrect pricing mode");
         assertEq(initialRateRedeemer.mTokenDataFeed(), address(0), "Feed should be unset for initial-rate pricing");
 
         vm.expectRevert(MidasRedeemer.CallerNotGatewayException.selector);
@@ -211,7 +259,7 @@ contract MidasRedeemerUnitTest is Test {
 
     /// @notice U:[MID-R-6]: `pendingTokenOutAmount` converts to output token decimals (6-decimal output)
     function test_U_MID_R_06_pendingTokenOutAmount_works_6_decimals() public {
-        MidasRedeemer redeemer6 = new MidasRedeemer(address(vault), tokenOut6, true);
+        MidasRedeemer redeemer6 = new MidasRedeemer(address(vault), tokenOut6, MidasPricingMode.Live);
         redeemer6.setAccount(account);
         redeemer6.requestRedeem(100e18);
 
@@ -235,7 +283,7 @@ contract MidasRedeemerUnitTest is Test {
 
     /// @notice U:[MID-R-7A]: `pendingTokenOutAmount` uses the initial request rate when feed is unset
     function test_U_MID_R_07A_pendingTokenOutAmount_uses_initial_rate_when_feed_unset() public {
-        MidasRedeemer initialRateRedeemer = new MidasRedeemer(address(vault), tokenOut18, false);
+        MidasRedeemer initialRateRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Initial);
         initialRateRedeemer.setAccount(account);
         initialRateRedeemer.requestRedeem(100e18);
 
@@ -244,6 +292,113 @@ contract MidasRedeemerUnitTest is Test {
 
         // 100e18 * 1.5e18 / 1e18 = 150e18
         assertEq(initialRateRedeemer.pendingTokenOutAmount(), 150e18, "Should use initial request rate");
+    }
+
+    /// @notice U:[MID-R-7B]: `Average` mode prices pending requests by the live feed rate, same as `Live`
+    function test_U_MID_R_07B_pendingTokenOutAmount_uses_live_rate_in_average_mode() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeem(100e18);
+
+        assertEq(uint8(averageRedeemer.pricingMode()), uint8(MidasPricingMode.Average), "Incorrect pricing mode");
+        assertEq(averageRedeemer.mTokenDataFeed(), address(dataFeed), "Feed should be set");
+
+        vault.setRates(1, 1.5e18, 1e18);
+        dataFeed.setRate(2e18);
+
+        // 100e18 * 2e18 / 1e18 = 200e18 (initial rate of 1.5e18 is ignored)
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 200e18, "Should use live rate");
+    }
+
+    /// @notice U:[MID-R-7C]: `Average` mode values the delayed part as the live-rate total net of the instant part
+    function test_U_MID_R_07C_pendingTokenOutAmount_average_mode_hybrid() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeemHybrid(100e18, 2_500, 0);
+
+        // 25e18 mToken redeemed instantly at the initial rate of 1e18, 75e18 left in the request
+        vault.setRates(1, 1e18, 1e18);
+        dataFeed.setRate(1.2e18);
+
+        // target = (75 + 25) * 1.2 = 120; instant part = 25 * 1 = 25; delayed part = 95
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 95e18, "Should be live-rate total net of instant part");
+
+        // `Live` mode would value the delayed part by the live rate alone: 75 * 1.2 = 90
+        MidasRedeemer liveRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Live);
+        liveRedeemer.setAccount(account);
+        liveRedeemer.requestRedeemHybrid(100e18, 2_500, 0);
+        assertEq(liveRedeemer.pendingTokenOutAmount(), 90e18, "Live mode should ignore the instant part");
+    }
+
+    /// @notice U:[MID-R-7D]: `Average` mode returns 0 when the instant part is worth at least the total
+    function test_U_MID_R_07D_pendingTokenOutAmount_average_mode_returns_zero_when_instant_exceeds_total() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeemHybrid(100e18, 2_500, 0);
+
+        // target = 100 * 0.25 = 25, instant part = 25 * 1 = 25
+        dataFeed.setRate(0.25e18);
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 0, "Should be 0 when target equals instant part");
+
+        dataFeed.setRate(0.1e18);
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 0, "Should be 0 when target is below instant part");
+    }
+
+    /// @notice U:[MID-R-7E]: `Average` mode with no instant part equals `Live` mode
+    function test_U_MID_R_07E_pendingTokenOutAmount_average_mode_plain_request_equals_live() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeem(100e18);
+
+        vault.setRates(1, 1.5e18, 1.25e18);
+        dataFeed.setRate(2e18);
+
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 160e18, "100 * 2 / 1.25");
+    }
+
+    /// @notice U:[MID-R-7F]: `pendingTokenOutAmount` nets out the request fee percent
+    function test_U_MID_R_07F_pendingTokenOutAmount_applies_fee_percent() public {
+        redeemer.requestRedeem(100e18);
+
+        dataFeed.setRate(2e18);
+        vault.setFeePercent(1, 500); // 5%
+
+        // gross = 100 * 2 / 1 = 200; fee = 200 * 500 / 10000 = 10; net = 190
+        assertEq(redeemer.pendingTokenOutAmount(), 190e18, "Should net out the fee");
+
+        MidasRedeemer redeemer6 = new MidasRedeemer(address(vault), tokenOut6, MidasPricingMode.Live);
+        redeemer6.setAccount(account);
+        redeemer6.requestRedeem(100e18);
+        dataFeed.setRate(2e18);
+        vault.setFeePercent(2, 500);
+        assertEq(redeemer6.pendingTokenOutAmount(), 190e6, "Should net out the fee in native decimals");
+    }
+
+    /// @notice U:[MID-R-7G]: `Average` mode also nets out the request fee percent
+    function test_U_MID_R_07G_pendingTokenOutAmount_average_mode_applies_fee_percent() public {
+        MidasRedeemer averageRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Average);
+        averageRedeemer.setAccount(account);
+        averageRedeemer.requestRedeemHybrid(100e18, 2_500, 0);
+
+        vault.setRates(1, 1e18, 1e18);
+        vault.setFeePercent(1, 1_000); // 10%
+        dataFeed.setRate(1.2e18);
+
+        // gross delayed = 95; fee = 9.5; net = 85.5
+        assertEq(averageRedeemer.pendingTokenOutAmount(), 85.5e18, "Should net out the fee in Average mode");
+    }
+
+    /// @notice U:[MID-R-2A]: `isHybrid` is set only by hybrid requests
+    function test_U_MID_R_02A_isHybrid_is_set_only_by_hybrid_requests() public {
+        assertFalse(redeemer.isHybrid(), "Should not be hybrid before requesting");
+
+        redeemer.requestRedeem(100e18);
+        assertFalse(redeemer.isHybrid(), "Plain request should not be hybrid");
+
+        MidasRedeemer hybridRedeemer = new MidasRedeemer(address(vault), tokenOut18, MidasPricingMode.Live);
+        hybridRedeemer.setAccount(account);
+        hybridRedeemer.requestRedeemHybrid(100e18, 0, 0);
+        assertTrue(hybridRedeemer.isHybrid(), "Hybrid request should be marked, even with zero instant share");
     }
 
     /// @notice U:[MID-R-8]: `claimableTokenOutAmount` returns the redeemer's token balance
@@ -297,7 +452,7 @@ contract MidasRedeemerUnitTest is Test {
         MidasRedemptionVaultMock vaultWithRevertingMToken =
             new MidasRedemptionVaultMock(address(revertingMToken), address(dataFeed));
         MidasRedeemer redeemerWithRevertingMToken =
-            new MidasRedeemer(address(vaultWithRevertingMToken), tokenOut18, true);
+            new MidasRedeemer(address(vaultWithRevertingMToken), tokenOut18, MidasPricingMode.Live);
         redeemerWithRevertingMToken.setAccount(account);
 
         uint256 quoteAmount = 40e18;
@@ -323,7 +478,8 @@ contract MidasRedeemerUnitTest is Test {
         NoReturnERC20Mock noReturnMToken = new NoReturnERC20Mock();
         MidasRedemptionVaultMock vaultWithNoReturnMToken =
             new MidasRedemptionVaultMock(address(noReturnMToken), address(dataFeed));
-        MidasRedeemer redeemerWithNoReturnMToken = new MidasRedeemer(address(vaultWithNoReturnMToken), tokenOut18, true);
+        MidasRedeemer redeemerWithNoReturnMToken =
+            new MidasRedeemer(address(vaultWithNoReturnMToken), tokenOut18, MidasPricingMode.Live);
         redeemerWithNoReturnMToken.setAccount(account);
 
         uint256 strandedMToken = 7e18;

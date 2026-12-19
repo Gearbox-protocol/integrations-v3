@@ -23,7 +23,7 @@ contract MidasIssuanceVaultAdapter is AbstractAdapter, IMidasIssuanceVaultAdapte
     using EnumerableSet for EnumerableSet.AddressSet;
 
     bytes32 public constant override contractType = "ADAPTER::MIDAS_ISSUANCE_VAULT";
-    uint256 public constant override version = 3_11;
+    uint256 public constant override version = 3_12;
 
     /// @notice mToken
     address public immutable override mToken;
@@ -86,14 +86,21 @@ contract MidasIssuanceVaultAdapter is AbstractAdapter, IMidasIssuanceVaultAdapte
         return false;
     }
 
+    /// @dev Checks that `tokenIn` is allowed, approves it to the vault and performs an instant deposit
+    /// @param tokenIn Payment token to deposit
+    /// @param amountToken Amount of payment token to deposit
+    /// @param minReceiveAmount Minimum amount of mToken to receive
     function _depositInstant(address tokenIn, uint256 amountToken, uint256 minReceiveAmount) internal {
         if (!_supportedInputTokens.contains(tokenIn)) revert TokenNotAllowedException();
 
         _executeSwapSafeApprove(
             tokenIn,
-            abi.encodeCall(
-                IMidasIssuanceVault.depositInstant,
-                (tokenIn, MidasDecimals.toE18(tokenIn, amountToken), minReceiveAmount, referrerId)
+            abi.encodeWithSelector(
+                bytes4(keccak256("depositInstant(address,uint256,uint256,bytes32)")),
+                tokenIn,
+                MidasDecimals.toE18(tokenIn, amountToken),
+                minReceiveAmount,
+                referrerId
             )
         );
     }

@@ -6,10 +6,10 @@ This integration enables Gearbox Credit Accounts (CAs) to onramp into Midas mTok
 
 Scope covered in this spec:
 
-- `MidasGateway`
+- `MidasRedemptionGateway`
 - `MidasRedeemer`
 - `MidasRedemptionVaultPhantomToken`
-- `MidasGatewayAdapter`
+- `MidasRedemptionGatewayAdapter`
 - `MidasLiquidator`
 
 The design combines immediate issuance/redemption (onramp/offramp) with delayed redemption requests (offramp). For delayed redemptions, each request is represented by a dedicated redeemer clone and collateralized via a per-output-token phantom token.
@@ -34,7 +34,7 @@ For Gearbox integration, this spec assumes:
 
 Main components:
 
-- **Adapter**: unified `MidasGatewayAdapter` called by `CreditFacade` during `multicall`; routes execution through `CreditManager` to the CA, which calls the gateway.
+- **Adapter**: unified `MidasRedemptionGatewayAdapter` called by `CreditFacade` during `multicall`; routes execution through `CreditManager` to the CA, which calls the gateway.
 - **Gateway**: fixed adapter target that orchestrates issuance, instant redemption, delayed redemption, and redeemer lifecycle.
 - **Redeemer clones**: one clone per delayed redemption request, each holding request-level state (`requestId`, pending/claimable balances).
 - **Phantom token**: one constructor-deployed token per gateway; exposes aggregate pending + claimable redemption value as collateral.
@@ -43,14 +43,14 @@ Main components:
 High-level data flow:
 
 1. Onramp (instant issuance):
-   - User submits `MidasGatewayAdapter.depositInstant/depositInstantDiff` via `CreditFacade.multicall`.
+   - User submits `MidasRedemptionGatewayAdapter.depositInstant/depositInstantDiff` via `CreditFacade.multicall`.
    - Adapter approves quote token and calls gateway `depositInstant`.
    - Gateway pulls `quoteToken` from CA, issues mToken via Midas issuance vault, returns mToken to CA.
 2. Offramp (instant redemption):
-   - User submits `MidasGatewayAdapter.redeemInstant/redeemInstantDiff` via `CreditFacade.multicall`.
+   - User submits `MidasRedemptionGatewayAdapter.redeemInstant/redeemInstantDiff` via `CreditFacade.multicall`.
    - Gateway pulls mToken from CA, redeems via Midas redemption vault, returns `quoteToken` to CA.
 3. Offramp (delayed redemption request):
-   - User submits `MidasGatewayAdapter.redeemRequest/redeemRequestDiff` via `CreditFacade.multicall`.
+   - User submits `MidasRedemptionGatewayAdapter.redeemRequest/redeemRequestDiff` via `CreditFacade.multicall`.
    - Gateway clones a new `MidasRedeemer`, links it to CA, transfers mToken into it, and calls redeemer `requestRedeem`.
    - Redeemer submits redemption request to Midas redemption vault and records `requestId`.
 4. Offramp settlement:
@@ -70,7 +70,7 @@ Purpose:
 
 Key behavior:
 
-- Constructor sets immutable references: redemption vault, mToken, quote token, mToken data feed; `gateway` is immutable `msg.sender` at deployment.
+- Constructor sets immutable references: redemption vault, mToken, quote token, `pricingMode` (`MidasPricingMode`), and mToken data feed (read from the vault, or `address(0)` in `Initial` mode); `gateway` is immutable `msg.sender` at deployment.
 - All mutating functions except `clearCancelledRequest` are `gatewayOnly`.
 - `setAccount(account)`: gateway sets the owning CA.
 - `requestRedeem(amountMTokenIn)`:
@@ -79,7 +79,7 @@ Key behavior:
   - sets `alreadyRedeemed = true` (one-time only).
 - `withdraw(amount)`: transfers `quoteToken` from redeemer to `account`.
 - Valuation functions:
-  - `pendingTokenOutAmount()`: computes expected output from pending request using **current** mToken data feed rate and **request-snapshot** `tokenOutRate`; returns 0 if request is processed (`status == 1`) or manually cleared.
+  - `pendingTokenOutAmount()`: computes expected output from the pending request using the mToken rate selected by `pricingMode` (see "Pricing modes" below) and the **request-snapshot** `tokenOutRate`, then nets out the request's `feePercent` the same way Midas `RedemptionVault._calcAndValidateRedeem` does; returns 0 if request is processed (`status == 1`) or manually cleared.
   - `claimableTokenOutAmount()`: returns on-chain `quoteToken` balance on the redeemer.
 - `clearCancelledRequest(amount)`:
   - callable by anyone when vault request `status == 2` (cancelled) and not yet manually cleared,
@@ -94,12 +94,12 @@ Redemption request status (from Midas vault `redeemRequests`):
 
 Security and pricing rationale:
 
-- Pending valuation uses the **current** mToken data feed rate, so collateral tracks live mToken pricing rather than a frozen snapshot.
+- In `Live` and `Average` modes, pending valuation uses the **current** mToken data feed rate, so collateral tracks live mToken pricing rather than a frozen snapshot; in `Initial` mode it uses the mToken rate stored on the request. `Average` additionally nets out the instant part of hybrid requests (see "Pricing modes").
 - `tokenOutRate` is fixed at request time from the vault request record.
 - Claimable amount is always the actual on-chain balance, so already-received settlement is never understated.
 - Request-level separation prevents cross-request state contamination and enables selective transfer/liquidation.
 
-### `MidasGateway`
+### `MidasRedemptionGateway`
 
 Purpose:
 
@@ -109,7 +109,7 @@ Purpose:
 State model:
 
 - `accountToRedeemers[account]`: all redeemers ever created for the account (retained indefinitely).
-- `accountToPendingRedeemers[account]`: subset still contributing to phantom collateral (pending or claimable balance > 0).
+- `accountToPendingRedeemers[account]`: subset still contributing to phantom collateral (pending or claimable balance > 0). In `Average` mode, hybrid redeemers contribute only via claimable balance.
 
 Key behavior:
 
@@ -143,8 +143,28 @@ Key behavior:
   - if `checkBorrowerGreenlist`, `newAccount` must be greenlisted,
   - moves redeemer between accounts in both redeemer sets and updates redeemer `account`.
 - `pendingAndClaimableTokenOutAmounts(account)`: sums pending and claimable across pending redeemers.
+  - In `Average` pricing mode, pending amounts of hybrid redeemers are excluded (treated as zero for phantom collateral);
+    claimable amounts are still counted. In other modes, and for non-hybrid redeemers, pending amounts are included.
+- `requestRedeemHybrid(amountMTokenIn, instantShare, minReceiveAmountInstantShare, extraData)`:
+  - same as `requestRedeem`, but `instantShare` of the amount is redeemed instantly to the caller and the rest is requested through a new redeemer,
+  - the redeemer is marked `isHybrid`, which makes it non-transferable when `pricingMode == Average`.
 - Hard limit of `MAX_PENDING_REDEEMERS_PER_ACCOUNT` (10) pending redeemers per account.
-- Constructor deploys `MidasRedeemer` (master clone implementation), `MidasLiquidator` (set as `transferMaster`), and optionally `MidasRedemptionVaultPhantomToken` when `withDelayedWithdrawals` is true.
+- Constructor deploys `MidasRedeemer` (master clone implementation), `MidasLiquidator` (set as `transferMaster`; skipped if a non-zero `_transferMaster` is passed, in which case that address is used instead), and optionally `MidasRedemptionVaultPhantomToken` when `withDelayedWithdrawals` is true.
+
+Pricing modes (`MidasPricingMode`, immutable on the gateway and passed to the redeemer / depositor clones):
+
+- `Initial`: pending requests are valued at the mToken rate stored on the request when it was created. No data feed is read.
+- `Live`: pending requests are valued at the current mToken rate from the vault's mToken data feed.
+- In every mode, redemption pending amounts are net of the request's fixed `feePercent` (`gross * feePercent / 10_000`), matching `RedemptionVault._calcAndValidateRedeem`.
+- `Average`: mirrors how Midas approves hybrid requests with `isAvgRate = true`, using the live mToken rate as the average rate. The whole request (instant part plus delayed part) is valued at the live rate, and the value already received for the instant part at the initial rate stored on the request is subtracted:
+  - redemption: `((amountMToken + amountMTokenInstant) * liveRate - amountMTokenInstant * initialMTokenRate) / tokenOutRate`, then net of `feePercent`,
+  - deposit: `(usdAmountWithoutFees + depositedInstantUsdAmount) / liveRate - depositedInstantUsdAmount / initialTokenOutRate`.
+  - If the instant part is already worth at least the total, the delayed part is valued at 0 (Midas itself cannot approve such a request on the avg path).
+  - For requests without an instant part this is equivalent to `Live`.
+  - Redeemers / depositors created through a hybrid request are recorded (`isHybrid`, set whenever a hybrid function is called, even with a zero instant share) and **cannot be transferred** in this mode (`transferRedeemer` / `transferDepositor` revert with the usual transfer-not-allowed errors), since their valuation depends on the instant part paid out to the original account; this stops liquidators from taking such positions. Transfers of hybrid redeemers / depositors are unrestricted in `Initial` and `Live`.
+  - Hybrid pending amounts are also **excluded** from `pendingAndClaimableTokenOutAmounts` in this mode (and therefore from phantom token balance / collateral). Claimable balances on those redeemers / depositors are still counted. The redeemer / depositor's own `pendingTokenOutAmount()` still returns the Average valuation for set-management and informational use.
+- The same modes apply to `MidasDepositGateway` / `MidasDepositor` (the value of a pending deposit is converted to mToken instead of quote token).
+- The check is enforced only at the gateway; adapters simply bubble up the revert.
 
 Access and transfer restrictions:
 
@@ -159,9 +179,9 @@ Purpose:
 
 Key behavior:
 
-- One phantom token per gateway when delayed withdrawals are enabled, deployed in `MidasGateway` constructor.
+- One phantom token per gateway when delayed withdrawals are enabled, deployed in `MidasRedemptionGateway` constructor.
 - Underlying token metadata comes from `quoteToken` (name, symbol, decimals).
-- `balanceOf(account)` = `pendingAmount + claimableAmount` from `gateway.pendingAndClaimableTokenOutAmounts(account)`.
+- `balanceOf(account)` = `pendingAmount + claimableAmount` from `gateway.pendingAndClaimableTokenOutAmounts(account)` (so in `Average` mode hybrid pending amounts do not contribute).
 - Non-transferable phantom semantics inherited from `PhantomERC20`.
 - `getPhantomTokenInfo()` links phantom token to `(gateway, quoteToken)`.
 
@@ -170,7 +190,7 @@ Audit relevance:
 - Collateral value depends on gateway/redeemer valuation logic, especially mToken data feed correctness and Midas vault request status handling.
 - Each gateway tracks exactly one quote-token redemption leg.
 
-### `MidasGatewayAdapter`
+### `MidasRedemptionGatewayAdapter`
 
 Purpose:
 
@@ -211,14 +231,18 @@ Purpose:
 
 Liquidator-specific assumptions:
 
-- Each gateway deploys its own `MidasLiquidator` in the constructor and sets it as `transferMaster`.
+- Each gateway either deploys its own `MidasLiquidator` in the constructor or is given an existing one, and sets it as `transferMaster`. One liquidator can serve several gateways (redemption and deposit), so a single liquidation may transfer redeemers/depositors of multiple gateways.
 - Liquidator supplies the full liquidation multicall (including redeemer transfers, collateral additions, withdrawals) externally.
 - Pending redemption value at liquidation time uses the same logic as normal collateral checks (current mToken data feed rate).
 
 Execution flow (`liquidateWithRedeemerTransfers`):
 
-1. Validates `gateway.transferMaster() == address(this)`.
-2. Validates gateway has a non-zero adapter in the credit account's credit manager.
+1. Scans the supplied multicall for `transferRedeemer` / `transferDepositor` calls. For each one, validates that:
+   - the call target is an adapter registered in the credit account's credit manager (`adapterToContract(target) != 0`),
+   - the adapter's target contract is a gateway of the matching type (`GATEWAY::MIDAS_REDEMPTION` for `transferRedeemer`, `GATEWAY::MIDAS_DEPOSIT` for `transferDepositor`),
+   - that gateway's `transferMaster() == address(this)`.
+   Any failure reverts with `NotValidGatewayException`. A multicall without transfer calls passes this step.
+2. Applies price updates and re-checks pause / loss-policy gates against the real liquidator.
 3. Pre-processes `addCollateral` calls in the supplied multicall: pulls tokens from `msg.sender` (liquidator) and approves credit manager.
 4. Sets `isTransferAllowed = true`.
 5. Calls `CreditFacade.liquidateCreditAccount(creditAccount, msg.sender, calls, lossPolicyData)`.
