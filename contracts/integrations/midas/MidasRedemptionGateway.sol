@@ -43,7 +43,7 @@ contract MidasRedemptionGateway is
     using SafeERC20 for IERC20;
 
     bytes32 public constant override contractType = "GATEWAY::MIDAS_REDEMPTION";
-    uint256 public constant override version = 3_13;
+    uint256 public constant override version = 3_10;
 
     /// @notice The mToken redemption vault
     address public immutable override midasRedemptionVault;

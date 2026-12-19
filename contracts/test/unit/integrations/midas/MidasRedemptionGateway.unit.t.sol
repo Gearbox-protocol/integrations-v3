@@ -310,7 +310,7 @@ contract MidasRedemptionGatewayUnitTest is Test {
     /// @notice U:[MID-G-1]: Constructor works as expected
     function test_U_MID_G_01_constructor_works() public view {
         assertEq(gateway.contractType(), "GATEWAY::MIDAS_REDEMPTION", "Incorrect contract type");
-        assertEq(gateway.version(), 3_13, "Incorrect version");
+        assertEq(gateway.version(), 3_10, "Incorrect version");
         assertEq(gateway.midasRedemptionVault(), address(redemptionVault), "Incorrect redemption vault");
         assertEq(gateway.mToken(), mToken, "Incorrect mToken");
         assertEq(gateway.quoteToken(), quoteToken, "Incorrect quote token");

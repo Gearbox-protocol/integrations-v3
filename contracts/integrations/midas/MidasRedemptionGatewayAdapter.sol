@@ -17,7 +17,7 @@ import {IMidasRedemptionGatewayAdapter} from "./interfaces/IMidasRedemptionGatew
 /// @notice Implements delayed-redemption logic for the Midas redemption gateway and handles redemption phantom tokens
 contract MidasRedemptionGatewayAdapter is AbstractAdapter, IMidasRedemptionGatewayAdapter {
     bytes32 public constant override contractType = "ADAPTER::MIDAS_REDEEM_GATEWAY";
-    uint256 public constant override version = 3_13;
+    uint256 public constant override version = 3_10;
 
     /// @notice mToken
     address public immutable override mToken;
